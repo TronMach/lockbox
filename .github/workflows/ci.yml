@@ -59,9 +59,11 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-fuzz
+      # The prebuilt cargo-fuzz is a musl binary and would default to a musl
+      # target, which the sanitizer can't use; name the glibc target.
       - name: Fuzz each target for 60 seconds
         working-directory: crates/lockbox-core
         run: |
           for target in vault_header file_chunks file_tamper names; do
-            cargo fuzz run "$target" -- -max_total_time=60 -max_len=140000 -rss_limit_mb=4096
+            cargo fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=60 -max_len=140000 -rss_limit_mb=4096
           done
