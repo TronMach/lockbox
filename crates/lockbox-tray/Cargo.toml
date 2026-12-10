@@ -1,0 +1,16 @@
+[package]
+name = "lockbox-tray"
+description = "Lockbox tray app: password window, vault list and auto-lock."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lockbox-core = { path = "../lockbox-core" }
+lockbox-mount = { path = "../lockbox-mount" }
+
+[lints]
+workspace = true

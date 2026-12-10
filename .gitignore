@@ -1,0 +1,6 @@
+/target
+**/*.rs.bk
+*.pdb
+# Test vaults and scratch data
+/scratch/
+*.lockbox-tmp
