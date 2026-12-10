@@ -2,7 +2,19 @@
 
 A Windows folder locker that encrypts each locked folder into a vault and shows it back at its original path only while it's unlocked. It runs in user mode (through [WinFsp](https://winfsp.dev/) once mounting lands), so a bug crashes Lockbox, not Windows.
 
-**Status:** milestone 2 of 9 (crypto core) done. The encryption library is in place, but nothing here locks folders yet. Where things stand and what comes next: [docs/STATUS.md](docs/STATUS.md). The full design: [docs/plan.md](docs/plan.md).
+**Status:** milestone 3 of 9 (command-line tool) done. `lockbox` can lock a folder into a vault and extract it back, crash-safely, but there's no mount, tray app or installer yet, so don't put real files in it until milestone 6's heavy-load gate passes. Where things stand and what comes next: [docs/STATUS.md](docs/STATUS.md). The full design: [docs/plan.md](docs/plan.md).
+
+## Using the command-line tool
+
+```
+lockbox lock <folder>                 encrypt a folder into <folder>.lockbox and remove the plain folder
+lockbox unlock --extract <vault>      decrypt it back to where it was and remove the vault
+lockbox passwd <vault>                change the password (no file is encrypted again)
+lockbox recover <vault>               set a new password with the 24-word recovery key
+lockbox verify <vault>                check every name and chunk and report damage
+```
+
+`<vault>` can be the vault folder or the folder it was locked from. `lockbox help <command>` lists the options (`--vault`, `--to`, `--use-recovery-key`, `--recovery-key-out`, `--new-recovery-key`). If a lock or unlock is interrupted (crash, power cut, a file in use), run the same command again to finish it; `unlock --extract` also rolls back an unfinished lock. Without the password or the recovery key, the files can't be recovered: there is no back door.
 
 ## Layout
 

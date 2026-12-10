@@ -30,6 +30,38 @@ Tests (`cargo test -p lockbox-core`, a few seconds):
 - Every one of the header's 231 bytes, flipped, is refused (`header.rs`).
 - Fuzz targets in `crates/lockbox-core/fuzz` (`vault_header`, `file_chunks`, `file_tamper`, `names`), run 60 s each in a new Linux CI job on nightly.
 
+### Milestone 3: command-line tool (2026-12-10)
+
+`crates/lockbox-cli` builds the `lockbox` binary. Commands:
+
+- `lockbox lock <folder> [--vault V] [--use-recovery-key | --recovery-key-out FILE]`: makes a vault (default `<folder>.lockbox` beside the folder), moves every file in, removes the plain folder. Run again after an interruption to finish.
+- `lockbox unlock --extract <vault> [--to F]`: decrypts back to the original path (kept encrypted in the vault's `info` file) or `--to`, then deletes the vault. Run again to finish; on a vault with an unfinished lock it rolls the lock back. `unlock` without `--extract` explains that mounting comes later.
+- `lockbox passwd <vault>`, `lockbox recover <vault> [--new-recovery-key [--recovery-key-out FILE]]`, `lockbox verify <vault>` (exit 1 if anything is damaged).
+- `<vault>` may be the vault folder or the original folder path (its `.lockbox` sibling is found).
+
+Modules (`src/`): `vault.rs` (on-disk layout, entries, info file), `journal.rs`, `lock.rs`, `extract.rs`, `verify.rs`, `keys.rs` (passwd, recover, showing a recovery key), `settings.rs`, `prompt.rs`, `fsutil.rs` (atomic writes, deletes, crash points).
+
+Tests (`cargo test -p lockbox-cli`, about a minute, most of it the kill tests):
+
+- Unit: journal (torn tail dropped, earlier damage refused, wrong key refused), settings.
+- `tests/cli.rs` (9): lock/verify/extract round trip (nested and empty folders, empty file, chunk-boundary sizes, a shortened long name, non-ASCII names, modified time kept, nothing plain visible in the vault), wrong password changes nothing, passwd and recover (including replacing the recovery key), one recovery key shared by two vaults, verify and extract refuse a flipped byte, verify reports a missing folder entry, refusals (vault inside folder, mismatched passwords, already locked, non-empty `--to`, no vault), links refused before anything changes (Unix), and the typed-back recovery-word check driven through pipes.
+- `tests/kill.rs` (3): a lock stopped at every one of its steps (about 55 with the test tree), then finished, rolled back or stopped again; an unlock stopped at every step (about 40), sometimes twice; and real kills at random moments during lock and unlock of 1.5 MB files. Each ends by comparing every byte with the original.
+
+### Format and behaviour decisions (milestone 3)
+
+- **Vault layout** (documented at the top of `vault.rs`): `vault.lockbox` header, `info` (encrypted original path), `journal` (only while unfinished), `d/<2>/<30>/` per folder from `dir_storage_name`. A file entry is its encrypted name holding the encrypted contents; a folder entry is `<name>.dir` holding its encrypted `DirId`; long names are `<hash>.lbs` (`.lbs.dir` for folders) with the full encrypted name in `<hash>.lbs.name`. `*.tmp` files are interrupted writes and are ignored. A folder's storage folder exists even when it's empty, so empty folders come back.
+- **Crash safety.** Lock: encrypt to `.tmp`, flush, read back to the end and compare SHA-256 with the original's, rename into place, journal `file <rel>`, then delete the original. Unlock: decrypt to `<name>.lockbox-tmp`, flush, re-read and compare with the authenticated stream's hash, rename, journal, then delete the vault's copy; a file already at the target is kept, and the vault copy dropped only if identical (otherwise it stops and asks him to move it). When all files are out: journal `cleanup`, delete `d/`, `info`, the header, the journal, the folder. A new vault's header is written last, so a folder without a header holding only `journal`/`info`/`*.tmp` is a lock that moved nothing (or an unlock that moved everything) and is cleared away by the next command.
+- **Journal**: records of 4-byte length plus `file::encrypt_bytes` of `lock <path>` / `extract <path>` / `file <rel>` / `cleanup`, each flushed. Encrypted so it shows no names; reading it needs the password, which resuming asks for anyway. A torn last record is dropped and cut off; damage before the end is refused.
+- **On Windows a folder can't be flushed**; `sync_dir` is a no-op there and NTFS's ordered metadata log is relied on. Renames use `std::fs::rename` (`MoveFileExW` with replace). Milestone 5's atomic saves should switch to `MoveFileExW` with `MOVEFILE_WRITE_THROUGH` (needs `unsafe` or the `windows` crate).
+- **Recovery key: one per vault by default** (never stored; a lost paper only exposes one vault). `--use-recovery-key` reuses an existing key so one paper can open all his vaults. A new key is shown once and he types back two random words, or it goes to a file he chose with `--recovery-key-out` (to print, then delete).
+- **Settings file** `%APPDATA%\Lockbox\settings.txt` (or `LOCKBOX_CONFIG_DIR`): the Argon2id settings from the first run's `calibrate(1 s, 1 GiB)`, used for new vaults and new passwords.
+- **Passwords at a terminal** are read without echo (`rpassword`); from a pipe, one line each (scripts, tests).
+- **Kept:** contents, names, empty folders, modified times (the vault file's own modified time carries it, as gocryptfs does). **Not kept:** other timestamps, attributes (read-only, hidden), alternate data streams, ACLs. Read-only originals are deleted after clearing the attribute.
+- **Refused before anything changes:** links and junctions, special files, non-Unicode names, a vault inside the folder or the reverse.
+- **Known limits:** a deleted file entry can't be detected (no manifest; the format binds contents to a file ID, not to the name, so two files' contents could also be swapped by someone with write access). Two `lockbox` processes on one vault aren't prevented (`File::try_lock` needs Rust 1.89). Extract stops at the first damaged file rather than salvaging the rest.
+- **Crash points** (`fsutil::crash_point`, `LOCKBOX_TEST_CRASH_AT=n`) exist only in debug builds.
+- New dependencies: `anyhow`, `clap` (derive), `rpassword`, `getrandom`, `sha2`, `zeroize`; `tempfile` for tests. All MIT/Apache-2.0 and Rust 1.85 or older.
+
 ## Decisions
 
 - Licence: GPL-3.0-or-later, so the `winfsp` crate (GPL-3.0) can be used in milestone 4. The plan's open choice of MIT through `winfsp_wrs` is closed unless JohnMark reopens it.
@@ -55,15 +87,15 @@ The layouts are documented at the top of `header.rs`, `file.rs` and `names.rs`. 
 - **Names.** AES-SIV with the folder's `DirId` as associated data, written as lower-case base32 (RFC 4648 alphabet, no padding, one canonical form). Lower case because Windows names ignore case. `DirId::ROOT` is all zeros; other folders get random IDs. A folder's entries live under `dir_storage_name(dir_id)`: 32 base32 characters of an HMAC of the ID, so the disk shows no nesting. Encrypted names longer than 220 characters are stored as `shortened_name` (base32 SHA-256 plus `.lbs`), with the full encrypted name kept beside it by the caller.
 - **Not in this crate:** locking key memory with `VirtualLock` (Windows; milestone 4 or 7). Keys are wiped on drop with `zeroize`.
 
-## Next: milestone 3, command-line tool (`lockbox-cli`)
+## Next: milestone 4, read-only WinFsp mount (`lockbox-mount`)
 
-Start in `crates/lockbox-cli`. Read plan.md section 2 "Lost password" and "Crash safety", and the milestone 3 line in section 5. Use `lockbox-core`'s API above; don't re-read its internals unless something's missing. Scope:
+Start in `crates/lockbox-mount`. Read plan.md section 3 (crates and Windows APIs), the milestone 4 line in section 5, and "Startup cleanup" in section 2. Use `lockbox-core`'s API (milestone 2 above) and the vault layout (milestone 3 above); read `crates/lockbox-cli/src/vault.rs` rather than re-deriving it.
 
-- Commands: `lockbox lock <folder>`, `unlock --extract`, `passwd`, `recover`, `verify`. Plus a crash-safe journal: encrypt each file, flush, read it back to the end with `DecryptReader` (or `decrypt_bytes`), record it in the journal, then delete the original. On start, finish or roll back from the journal.
-- Decide and document the vault's folder layout. Suggested, following the core's names module: `vault.lockbox` (the header), `d/<first 2 chars>/<rest of dir_storage_name>/` per folder, each entry named by `NameCipher::encrypt`, a folder entry holding its child's `DirId` (encrypted with `file::encrypt_bytes`), long names via `shortened_name` with the full name in a side file.
-- First run: `KdfParams::calibrate(about 1 s, 1 GiB)` and store the result (in each header it's already stored; a settings file only needs it for new vaults).
-- Recovery key: show the 24 words once at vault creation and ask him to confirm he has saved them. Decide one key per vault or one shared key.
-- Kill tests: stop the process at random points during lock and unlock, and check nothing is lost.
-- Use `tempfile` for test folders. The CLI needs the same `unsafe_code = "deny"` as the core.
+- First step: the mount needs the same layout code as the CLI. Move `vault.rs` (and `fsutil.rs`'s helpers it uses) out of the binary into a shared library, either a new crate (for example `crates/lockbox-vault`) or by giving `lockbox-cli` a `lib.rs`, so both use one implementation. Keep the CLI tests passing unchanged.
+- Mount a vault on a drive letter, read-only: directory listing via `Vault::list` (skip damaged entries, log them), file size from `file::plain_len` of the vault file's length, reads through `FileCipher::decrypt_chunk` for the chunks a read touches (random access, no full-file decrypt). A failed chunk is a read error, never data.
+- Mark the mount as not indexed. Refuse to mount a vault with an unfinished journal (tell him to finish the lock or unlock first).
+- Add a `lockbox unlock <vault>` path (without `--extract`) that mounts, replacing the current "not available yet" message, and `lockbox lock` of a mounted vault should unmount.
+- WinFsp needs the driver installed on the CI runner (`choco install winfsp` or the MSI) for mount tests; keep pure layout tests runnable without it.
+- `lockbox-mount` will need `unsafe` for Windows APIs: allow it in that crate only, with `// SAFETY:` comments (see Decisions).
 
-Milestone 4 (read-only WinFsp mount) follows in `crates/lockbox-mount`.
+Milestone 5 (read-write mount with atomic saves) follows.
