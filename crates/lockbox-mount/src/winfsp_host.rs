@@ -24,6 +24,7 @@ use winfsp::filesystem::ModificationDescriptor;
 
 use crate::MountAt;
 use crate::fs::{FileState, FsError, Node, VaultFs};
+use crate::trace::trace;
 use crate::win;
 
 const STATUS_END_OF_FILE: i32 = 0xC000_0011_u32 as i32;
@@ -127,6 +128,11 @@ pub struct LockboxFs {
 }
 
 impl LockboxFs {
+    /// A handle's file for the trace: its name and which open file it is.
+    fn who(h: &Handle) -> String {
+        format!("{:?} [{:p}]", h.state.node().name, Arc::as_ptr(&h.state))
+    }
+
     fn path(name: &U16CStr) -> String {
         name.to_string_lossy()
     }
@@ -211,7 +217,9 @@ impl FileSystemContext for LockboxFs {
             return Err(status(code));
         }
         self.set_stored_name(file_name, file_info);
-        Ok(self.handle(state, file_info.as_mut()))
+        let handle = self.handle(state, file_info.as_mut());
+        trace!("open {}", Self::who(&handle));
+        Ok(handle)
     }
 
     fn create(
@@ -236,7 +244,9 @@ impl FileSystemContext for LockboxFs {
             .create(&Self::path(file_name), kind)
             .map_err(to_fsp)?;
         self.set_stored_name(file_name, file_info);
-        Ok(self.handle(state, file_info.as_mut()))
+        let handle = self.handle(state, file_info.as_mut());
+        trace!("create {}", Self::who(&handle));
+        Ok(handle)
     }
 
     fn overwrite(
@@ -248,12 +258,14 @@ impl FileSystemContext for LockboxFs {
         _extra_buffer: Option<&[u8]>,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
+        trace!("overwrite {}", Self::who(context));
         self.fs.set_size(&context.state, 0).map_err(to_fsp)?;
         fill_info(&context.state.node(), file_info);
         Ok(())
     }
 
     fn cleanup(&self, context: &Handle, _file_name: Option<&U16CStr>, flags: u32) {
+        trace!("cleanup {} flags {flags:#x}", Self::who(context));
         if flags & CLEANUP_DELETE != 0 {
             if let Err(e) = self.fs.delete(&context.state) {
                 self.fs.report_problem(&format!(
@@ -268,12 +280,14 @@ impl FileSystemContext for LockboxFs {
     }
 
     fn close(&self, context: Handle) {
+        trace!("close {}", Self::who(&context));
         self.fs.close(&context.state);
     }
 
     fn flush(&self, context: Option<&Handle>, file_info: &mut FileInfo) -> winfsp::Result<()> {
         match context {
             Some(handle) => {
+                trace!("flush {}", Self::who(handle));
                 self.fs.flush(&handle.state).map_err(to_fsp)?;
                 fill_info(&handle.state.node(), file_info);
             }
@@ -371,6 +385,12 @@ impl FileSystemContext for LockboxFs {
         file_info: &mut FileInfo,
     ) -> winfsp::Result<u32> {
         let at = (!write_to_eof).then_some(offset);
+        trace!(
+            "write {} at {at:?} {} bytes{}",
+            Self::who(context),
+            buffer.len(),
+            if constrained_io { " (paging)" } else { "" }
+        );
         let n = self
             .fs
             .write(&context.state, at, buffer, constrained_io)
@@ -386,6 +406,15 @@ impl FileSystemContext for LockboxFs {
         set_allocation_size: bool,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
+        trace!(
+            "set size {} to {new_size}{}",
+            Self::who(context),
+            if set_allocation_size {
+                " (allocation)"
+            } else {
+                ""
+            }
+        );
         // Space isn't reserved ahead; a smaller allocation cuts the file.
         if !set_allocation_size || new_size < context.state.node().size {
             self.fs.set_size(&context.state, new_size).map_err(to_fsp)?;
@@ -434,13 +463,18 @@ impl FileSystemContext for LockboxFs {
         new_file_name: &U16CStr,
         replace_if_exists: bool,
     ) -> winfsp::Result<()> {
-        self.fs
-            .rename(
-                &context.state,
-                &Self::path(new_file_name),
-                replace_if_exists,
-            )
-            .map_err(to_fsp)
+        let result = self.fs.rename(
+            &context.state,
+            &Self::path(new_file_name),
+            replace_if_exists,
+        );
+        trace!(
+            "rename {} to {:?}: {:?}",
+            Self::who(context),
+            Self::path(new_file_name),
+            result.as_ref().map_err(|e| e.to_string())
+        );
+        result.map_err(to_fsp)
     }
 
     fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> winfsp::Result<()> {

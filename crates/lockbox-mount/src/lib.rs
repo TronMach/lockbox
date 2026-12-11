@@ -11,6 +11,7 @@
 
 mod draft;
 pub mod fs;
+mod trace;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]

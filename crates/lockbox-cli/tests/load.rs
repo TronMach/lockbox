@@ -35,8 +35,15 @@ fn winfsp_available() -> bool {
     false
 }
 
-fn unlock(env: &Env, vault: &str) -> (std::process::Child, PathBuf) {
-    let mut child = env.command().args(["unlock", vault]).spawn().unwrap();
+/// Opens `vault` in the background; the mount records each step it takes
+/// in `trace` (see `lockbox_mount`'s trace module).
+fn unlock(env: &Env, vault: &str, trace: &Path) -> (std::process::Child, PathBuf) {
+    let mut child = env
+        .command()
+        .args(["unlock", vault])
+        .env("LOCKBOX_TRACE", trace)
+        .spawn()
+        .unwrap();
     child
         .stdin
         .take()
@@ -155,7 +162,7 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
 
     let mut last_stderr = String::new();
     for round in 0..rounds {
-        let (mut child, shown) = unlock(&env, &v);
+        let (mut child, shown) = unlock(&env, &v, &env.path(&format!("trace-{round}.txt")));
         assert_eq!(shown, folder);
         // A fresh mount clears what the last kill left.
         assert_eq!(
@@ -194,13 +201,28 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
                         )
                     })
                     .collect();
+                // What the last two mounts did with this file (and its
+                // save-by-rename copy), from their traces.
+                let stem = format!("\"{i}.");
+                let mut steps = Vec::new();
+                for name in [
+                    format!("trace-{}.txt", round.saturating_sub(1)),
+                    format!("trace-{}-tidy.txt", round.saturating_sub(1)),
+                ] {
+                    let text = fs::read_to_string(env.path(&name)).unwrap_or_default();
+                    let lines: Vec<&str> = text.lines().filter(|l| l.contains(&stem)).collect();
+                    steps.push(format!("{name}:"));
+                    steps.extend(lines.iter().rev().take(80).rev().map(|l| format!("  {l}")));
+                }
                 panic!(
                     "round {round}: {} is neither its saved nor its new version ({} bytes); \
-                     its versions, newest first:\n{}\nwhat the killed mount said:\n{}",
+                     its versions, newest first:\n{}\nwhat the killed mount said:\n{}\n\
+                     what the mounts did with it:\n{}",
                     rel_name(*i),
                     now.len(),
                     history.join("\n"),
-                    last_stderr
+                    last_stderr,
+                    steps.join("\n")
                 );
             }
             versions.writing = None;
@@ -294,7 +316,7 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
         println!("round {round}: killed with {pending} write(s) in flight");
 
         // Drop any half-done save-by-rename copies on the next mount.
-        let (mut child, _) = unlock(&env, &v);
+        let (mut child, _) = unlock(&env, &v, &env.path(&format!("trace-{round}-tidy.txt")));
         for i in model.keys() {
             let saving = folder.join(rel_name(*i)).with_extension("saving");
             let _ = fs::remove_file(saving);

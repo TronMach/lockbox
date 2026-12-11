@@ -77,7 +77,9 @@ function Invoke-Workload([string]$Side, [string]$Dir) {
     Push-Location $Dir
     try {
         $result = [ordered]@{}
-        Measure-Step $Side 'git clone' { Invoke-Native 'git clone' { git clone --quiet $GitRepo repo } }
+        # Symbolic links as plain files on both sides: a vault can't keep
+        # them (docs/STATUS.md), and git falls back to this by itself there.
+        Measure-Step $Side 'git clone' { Invoke-Native 'git clone' { git clone --quiet --config core.symlinks=false $GitRepo repo } }
         Set-Location repo
         Measure-Step $Side 'git fsck' { Invoke-Native 'git fsck' { git fsck --full --no-progress } }
         $tags = @(git tag --sort=-creatordate | Select-Object -First 6)
@@ -173,7 +175,9 @@ try {
             $v = @("$($vaultResult[$k])" -split "`r?`n")
             $diff = Compare-Object $p $v | Select-Object -First 40 |
                 ForEach-Object { "$(if ($_.SideIndicator -eq '<=') { 'plain' } else { 'vault' }): $($_.InputObject)" }
-            throw "'$k' differs between the plain folder and the vault:`n$($diff -join "`n")"
+            Write-Host "'$k' differs between the plain folder and the vault:"
+            $diff | ForEach-Object { Write-Host "  $_" }
+            throw "'$k' differs between the plain folder and the vault (listed above)"
         }
     }
     Write-Host 'The plain folder and the vault gave the same results.'

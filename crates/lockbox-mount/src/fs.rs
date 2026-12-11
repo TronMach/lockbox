@@ -660,8 +660,14 @@ impl VaultFs {
             return Ok(());
         };
         let vault = self.lock_vault();
-        let (size, modified) = draft.commit(vault.key(), &inner.node.path)?;
+        let result = draft.commit(vault.key(), &inner.node.path);
         drop(vault);
+        crate::trace::trace!(
+            "save {:?}: {:?}",
+            inner.node.name,
+            result.as_ref().map(|r| r.0).map_err(|e| e.to_string())
+        );
+        let (size, modified) = result?;
         inner.draft = None;
         inner.reader = None;
         inner.node.size = size;
