@@ -12,9 +12,11 @@
 //! end the vault is closed and read back through a fresh view.
 //!
 //! A few operations are left out because NTFS and the mount are allowed to
-//! differ on them (see `allowed`): deleting or replacing a file that still
-//! has an open handle (NTFS may use POSIX semantics, which the mount
-//! doesn't), and moving or removing a folder with an open handle inside.
+//! differ on them (see `allowed` and `replaces_a_folder`): deleting or
+//! replacing a file that still has an open handle, and renaming a folder
+//! over an existing empty one (Rust's `fs::rename` asks for POSIX rename
+//! semantics, which NTFS has and the mount doesn't: it never replaces a
+//! folder); and moving or removing a folder with an open handle inside.
 //!
 //! `LOCKBOX_EXERCISE_STEPS` (default 400) and `LOCKBOX_EXERCISE_SEED`
 //! (default fixed; `random` for a new one) set the run. The load job runs
@@ -321,6 +323,15 @@ impl Tracker {
     }
 }
 
+/// Whether `op` renames a folder over another existing folder (see the
+/// module comment).
+fn replaces_a_folder(plain: &Side, op: &Op) -> bool {
+    match op {
+        Op::RenameDir(from, to) => fold(from) != fold(to) && plain.path(to).is_dir(),
+        _ => false,
+    }
+}
+
 /// Every file and folder under `root`: `/` path to contents (`None` for a
 /// folder).
 fn snapshot(root: &Path) -> BTreeMap<String, Option<Vec<u8>>> {
@@ -426,6 +437,12 @@ fn random_operations_match_a_plain_folder() {
         handles: (0..HANDLES).map(|_| None).collect(),
     };
     assert_eq!(snapshot(&plain.root), snapshot(&vault.root));
+    // Some tools (cargo, for one) resolve paths with GetFinalPathNameByHandle;
+    // record whether that works on a drive-letter mount.
+    println!(
+        "canonicalize on the drive: {:?}",
+        fs::canonicalize(vault.path("hello.txt"))
+    );
 
     let mut tracker = Tracker {
         open: vec![None; HANDLES],
@@ -435,7 +452,7 @@ fn random_operations_match_a_plain_folder() {
     let mut agreed_failures = 0u64;
     while done < steps {
         let op = random_op(&mut rng);
-        if !tracker.allowed(&op) {
+        if !tracker.allowed(&op) || replaces_a_folder(&plain, &op) {
             continue;
         }
         // Reusing a slot closes what it had open, on both sides alike.

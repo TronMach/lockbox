@@ -74,8 +74,10 @@ function Close-LockboxVault {
     param([string]$Exe, [string]$Vault, $Unlocked, [int]$TimeoutSeconds = 300)
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
     while ($true) {
+        # Already closed (an earlier `lockbox lock` did it).
+        if ($Unlocked.Process.HasExited) { break }
         $r = Invoke-Lockbox -Exe $Exe -Arguments @('lock', $Vault)
-        if ($r.ExitCode -eq 0) { break }
+        if ($r.ExitCode -eq 0 -or $r.StdErr -match 'already locked') { break }
         if ((Get-Date) -gt $deadline) {
             throw "lockbox lock couldn't close $Vault`n$($r.StdErr)"
         }

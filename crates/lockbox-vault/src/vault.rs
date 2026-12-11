@@ -407,6 +407,25 @@ pub fn hash_encrypted(key: &VaultKey, path: &Path) -> Result<([u8; 32], u64)> {
     Ok((hasher.finalize().into(), total))
 }
 
+/// Reads a vault file to the end so that every chunk is authenticated,
+/// without hashing it. Returns the plain length. Cheaper than
+/// [`hash_encrypted`] when only "does it all decrypt" matters (the mount's
+/// check of each saved version).
+pub fn check_encrypted(key: &VaultKey, path: &Path) -> Result<u64> {
+    let mut reader = open_encrypted(key, path)?;
+    let mut buf = zeroize::Zeroizing::new(vec![0u8; COPY_BUF]);
+    let mut total = 0u64;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .with_context(|| format!("{} is damaged", path.display()))?;
+        if n == 0 {
+            return Ok(total);
+        }
+        total += n as u64;
+    }
+}
+
 /// Hashes a plain file's contents.
 pub fn hash_plain(path: &Path) -> Result<[u8; 32]> {
     use sha2::{Digest, Sha256};

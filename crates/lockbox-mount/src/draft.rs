@@ -304,7 +304,7 @@ impl Draft {
         self.file.sync_all()?;
 
         // Never replace a good file with one that doesn't read back.
-        let (_, len) = lockbox_vault::vault::hash_encrypted(key, &self.tmp_path)
+        let len = lockbox_vault::vault::check_encrypted(key, &self.tmp_path)
             .map_err(|e| FsError::Damaged(format!("the new version doesn't read back: {e:#}")))?;
         if len != self.size {
             return Err(FsError::Damaged(

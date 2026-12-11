@@ -58,14 +58,14 @@ $env:GIT_AUTHOR_EMAIL = 'load@test.invalid'; $env:GIT_COMMITTER_EMAIL = 'load@te
 $timings = [System.Collections.Generic.List[object]]::new()
 
 function Invoke-Native([string]$What, [scriptblock]$Block) {
-    & $Block
+    & $Block | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "$What failed with exit code $LASTEXITCODE" }
 }
 
 function Measure-Step([string]$Side, [string]$Step, [scriptblock]$Block) {
     Write-Host "[$Side] $Step"
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    & $Block
+    & $Block | Out-Host
     $sw.Stop()
     $timings.Add([pscustomobject]@{ Side = $Side; Step = $Step; Seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1) })
 }
@@ -85,7 +85,7 @@ function Invoke-Workload([string]$Side, [string]$Dir) {
             for ($i = 0; $i -lt $Loops; $i++) {
                 foreach ($t in $tags) {
                     Invoke-Native 'git checkout' { git checkout --quiet $t }
-                    Invoke-Native 'git status' { git status --porcelain | Out-Null }
+                    Invoke-Native 'git status' { git status --porcelain }
                 }
                 Invoke-Native 'git checkout' { git checkout --quiet $main }
             }

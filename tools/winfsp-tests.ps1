@@ -44,6 +44,9 @@ Write-Host 'The tests archive holds:'
 Get-ChildItem -Recurse $tools | ForEach-Object { Write-Host "  $($_.FullName.Substring($tools.Length))" }
 $testsExe = Get-ChildItem -Recurse $tools -Filter 'winfsp-tests-x64.exe' | Select-Object -First 1
 if (-not $testsExe) { throw 'winfsp-tests-x64.exe is not in the archive' }
+# The test program links to WinFsp's DLL; put the installed one beside it.
+$installDir = (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\WinFsp' -Name InstallDir).InstallDir
+Copy-Item (Join-Path $installDir 'bin\winfsp-x64.dll') $testsExe.DirectoryName
 $fsbench = Get-ChildItem -Recurse $tools -Filter 'fsbench-x64.exe' | Select-Object -First 1
 
 # The exclusions: one test name (wildcards allowed) per line, then "#" and why.

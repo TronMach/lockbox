@@ -69,6 +69,9 @@ jobs:
       - name: Save cost by file size
         if: success() || failure()
         run: cargo test --release --locked -p lockbox-mount --test save_cost -- --ignored --nocapture
+      - name: Path resolution on a folder mount (recorded, not checked)
+        if: success() || failure()
+        run: cargo test --release --locked -p lockbox-mount --test winfsp a_folder_mount -- --nocapture
       - name: Random-operation exerciser on the real mount (3 seeds)
         if: success() || failure()
         shell: pwsh

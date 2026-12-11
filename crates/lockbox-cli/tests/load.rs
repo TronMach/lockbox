@@ -184,10 +184,13 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
                     s
                 };
                 loop {
+                    // Each file has one writer: two programs writing one
+                    // file at once may leave a mix of both, on any disk.
                     let i = if w == 0 {
                         (rng() % LARGE_FILES as u64) as usize
                     } else {
-                        LARGE_FILES + (rng() % SMALL_FILES as u64) as usize
+                        let share = SMALL_FILES / 3;
+                        LARGE_FILES + (w - 1) * share + (rng() % share as u64) as usize
                     };
                     let len = if i < LARGE_FILES {
                         LARGE / 2 + (rng() as usize % LARGE)
