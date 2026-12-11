@@ -1,6 +1,6 @@
 [package]
 name = "lockbox-mount"
-description = "Shows an unlocked Lockbox vault as a folder through WinFsp."
+description = "Shows an unlocked Lockbox vault as a drive through WinFsp."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,6 +10,28 @@ publish.workspace = true
 
 [dependencies]
 lockbox-core = { path = "../lockbox-core" }
+lockbox-vault = { path = "../lockbox-vault" }
+anyhow = "1"
+zeroize = "1.9"
+
+[target.'cfg(windows)'.dependencies]
+# No default features: the mount needs neither async I/O nor notifications,
+# and the delay-load link flags are set in this crate's build.rs.
+winfsp = { version = "0.13.2", default-features = false }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+proptest = "1.12"
+tempfile = "3"
 
 [lints]
 workspace = true

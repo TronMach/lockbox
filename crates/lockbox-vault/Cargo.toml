@@ -1,0 +1,18 @@
+[package]
+name = "lockbox-vault"
+description = "On-disk layout of a Lockbox vault, shared by the command-line tool and the mount."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+lockbox-core = { path = "../lockbox-core" }
+anyhow = "1"
+sha2 = { version = "0.11", default-features = false }
+zeroize = "1.9"
+
+[lints]
+workspace = true

@@ -263,8 +263,23 @@ fn refuses_what_it_should() {
 
     let vault = env.path("Private.lockbox");
     let v = vault.to_str().unwrap();
+    // Naming the vault itself: it isn't open, so there's nothing to close.
+    let msg = failed(&env.run(&["lock", v], ""));
+    assert!(msg.contains("already locked"), "{msg}");
+    assert!(vault.join("vault.lockbox").exists());
+
+    // Opening as a drive needs Windows (mount.rs tests it there); without
+    // a password it stops before anything happens.
     let msg = failed(&env.run(&["unlock", v], ""));
-    assert!(msg.contains("--extract"), "{msg}");
+    if cfg!(windows) {
+        assert!(msg.contains("no answer"), "{msg}");
+    } else {
+        assert!(msg.contains("--extract"), "{msg}");
+    }
+    let msg = failed(&env.run(&["unlock", v, "--drive", "12"], ""));
+    assert!(msg.contains("drive letter"), "{msg}");
+    let msg = failed(&env.run(&["unlock", v, "--drive", "Z", "--extract"], ""));
+    assert!(msg.contains("cannot be used with"), "{msg}");
 
     let busy = env.path("busy");
     fs::create_dir(&busy).unwrap();

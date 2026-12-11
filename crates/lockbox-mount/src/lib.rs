@@ -1,10 +1,100 @@
-//! Shows an unlocked Lockbox vault as a folder through WinFsp.
+//! Shows an unlocked Lockbox vault as a drive through WinFsp.
 //!
-//! Milestones 4 (read-only) and 5 (read-write) fill this in.
+//! - [`fs`]: a read-only view of an open vault (lookups, listings, and
+//!   reads that decrypt only the chunks they touch). No Windows code, so
+//!   it's tested everywhere.
+//! - [`Mount`] (Windows): serves that view on a drive letter.
+//! - [`mount_and_wait`], [`is_mounted`] and [`request_close`]: how the
+//!   command-line tool opens a vault, and how `lockbox lock` closes it
+//!   again from another process (a named event per vault).
+//!
+//! Milestone 4 is read-only; milestone 5 adds writing.
+
+pub mod fs;
+#[cfg(windows)]
+mod win;
+#[cfg(windows)]
+mod winfsp_host;
+
+use std::path::Path;
+use std::time::Duration;
+
+use anyhow::Result;
+
+pub use fs::ReadOnlyFs;
+#[cfg(windows)]
+pub use win::{CloseSignal, winfsp_install_dir};
+#[cfg(windows)]
+pub use winfsp_host::Mount;
 
 /// Vault format version this mount layer understands.
 pub fn supported_format() -> u16 {
     lockbox_core::FORMAT_VERSION
+}
+
+/// How long `lockbox lock` waits for an open vault to close.
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The vault ID of the vault at `root`, from its header (no password needed).
+fn vault_id(root: &Path) -> Result<[u8; 16]> {
+    Ok(*lockbox_vault::vault::read_header(root)?.vault_id())
+}
+
+/// Whether the vault at `root` is open (mounted) in a running `lockbox`.
+pub fn is_mounted(root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        vault_id(root).is_ok_and(|id| win::is_mounted(&id))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = root;
+        false
+    }
+}
+
+/// Asks the running `lockbox` that has the vault at `root` open to close it,
+/// and waits until it has. Returns `false` if it wasn't open.
+pub fn request_close(root: &Path) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        win::request_close(&vault_id(root)?, CLOSE_TIMEOUT)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (root, vault_id);
+        Ok(false)
+    }
+}
+
+/// Mounts `fs` read-only on `drive` (or the highest free letter), calls
+/// `on_mounted` with the mount point, then waits until Ctrl+C or
+/// [`request_close`] and unmounts.
+pub fn mount_and_wait(
+    fs: ReadOnlyFs,
+    drive: Option<char>,
+    on_mounted: impl FnOnce(&str),
+) -> Result<()> {
+    #[cfg(windows)]
+    {
+        // Claim the vault first, so it can't be mounted twice.
+        let signal = CloseSignal::create(&fs.vault_id())?;
+        let mount = Mount::new(fs, drive)?;
+        signal.catch_ctrl_c();
+        on_mounted(mount.mount_point());
+        signal.wait();
+        drop(mount);
+        drop(signal);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (fs, drive, on_mounted);
+        anyhow::bail!(
+            "opening a vault as a drive needs Windows with WinFsp. To decrypt it back into a \
+             normal folder instead, use `lockbox unlock --extract`"
+        )
+    }
 }
 
 #[cfg(test)]

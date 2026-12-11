@@ -59,6 +59,12 @@ pub fn run(path: &Path, to: Option<&Path>) -> Result<()> {
         }
     };
     let to = to.map(fsutil::absolute).transpose()?;
+    if lockbox_mount::is_mounted(&root) {
+        bail!(
+            "{} is open as a drive; lock it first with `lockbox lock`, then extract it",
+            root.display()
+        );
+    }
 
     let password = prompt::password()?;
     let mut vault = Vault::open(&root, password.as_bytes())?;
