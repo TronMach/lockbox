@@ -14,7 +14,7 @@ use proptest::prelude::*;
 
 use common::{CHUNK, PASSWORD};
 
-fn read_all(fs: &lockbox_mount::ReadOnlyFs, rel: &str) -> Vec<u8> {
+fn read_all(fs: &lockbox_mount::VaultFs, rel: &str) -> Vec<u8> {
     let node = fs.lookup(rel).unwrap();
     let file = fs.open(&node).unwrap();
     let mut out = vec![0u8; node.size as usize + 10];
@@ -139,7 +139,7 @@ proptest! {
     fn any_range_reads_the_right_bytes(ranges in prop::collection::vec((0u64..(3 * 65536 + 200), 0usize..140_000), 1..20)) {
         // One vault and one view for all cases: opening runs Argon2id.
         thread_local! {
-            static VAULT: (tempfile::TempDir, common::TestVault, lockbox_mount::ReadOnlyFs) = {
+            static VAULT: (tempfile::TempDir, common::TestVault, lockbox_mount::VaultFs) = {
                 let dir = tempfile::tempdir().unwrap();
                 let tv = common::build(dir.path());
                 let (fs, _) = common::open(&tv.root);
@@ -285,7 +285,7 @@ fn a_vault_with_an_unfinished_lock_is_refused() {
     let tv = common::build(dir.path());
     fs::write(tv.root.join(vault::JOURNAL_FILE), b"").unwrap();
     let v = Vault::open(&tv.root, PASSWORD).unwrap();
-    let err = lockbox_mount::ReadOnlyFs::new(v, |_| {}).err().unwrap();
+    let err = lockbox_mount::VaultFs::new(v, |_| {}).err().unwrap();
     assert!(err.to_string().contains("unfinished"), "{err}");
 }
 

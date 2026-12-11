@@ -1,29 +1,56 @@
-//! A read-only view of an open vault: find entries by path, list folders,
-//! and read any byte range of a file by decrypting only the chunks it
-//! touches.
+//! A vault opened for use: find entries by path, list folders, read any
+//! byte range of a file by decrypting only the chunks it touches, and
+//! change it (create, write, cut, rename, delete, new folders).
 //!
 //! Nothing here is Windows-specific, so it's tested on every platform. The
 //! WinFsp layer (`winfsp_host`) only translates between this and Windows.
 //!
-//! A vault doesn't change while it's mounted read-only, so each folder is
-//! listed and its names decrypted once, then kept. Entries that can't be
-//! read (a name that doesn't decrypt, a file with an impossible length, a
-//! folder whose ID is damaged) are left out of the listing and reported
-//! once through the `report` callback.
+//! **Listings.** Each folder is listed and its names decrypted once, then
+//! kept and updated by every change made through this view. Entries that
+//! can't be read (a name that doesn't decrypt, a file with an impossible
+//! length, a folder whose ID is damaged) are left out and reported once
+//! through the `report` callback. Nothing else may change the vault while
+//! it's open.
+//!
+//! **Open files.** Every handle on one entry shares one [`FileState`], so a
+//! handle reading a file sees what another just wrote. Writes go to a
+//! [`Draft`], a new encrypted copy beside the entry, which replaces the
+//! entry atomically when it's saved: when a handle that changed it is
+//! cleaned up (the program closed it), on a flush, at the last close, and
+//! when the drive closes. A crash leaves the old or the new version.
+//!
+//! **Order of changes on disk**, so a crash at any point loses nothing that
+//! was saved and leaves nothing a reader trips over:
+//! - new file: the long-name file (if any), then the empty entry, each
+//!   written to a `.tmp` and renamed into place;
+//! - new folder: its storage folder, the long-name file, then the entry;
+//! - rename: the new long-name file, the rename (with write-through), then
+//!   the old long-name file is removed;
+//! - delete: the entry, then its long-name file and (for a folder) its
+//!   empty storage folder. An orphaned long-name file or empty storage
+//!   folder is harmless; `lockbox verify` notes it.
+//!
+//! **Locks**, always taken in this order: the tree (listings and the table
+//! of open files), then a file's state, then the vault (names and key).
+//! Reads and writes take only their file's lock, so different files are
+//! read and written in parallel.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
-use lockbox_core::DirId;
 use lockbox_core::file::{
     ENCRYPTED_CHUNK_SIZE, FILE_HEADER_LEN, FileCipher, FileHeader, plain_len,
 };
-use lockbox_vault::vault::{self, Kind, Vault};
+use lockbox_core::{DirId, file};
+use lockbox_vault::fsutil;
+use lockbox_vault::vault::{self, FOLDER_SUFFIX, Kind, LONG_NAME_SUFFIX, Vault};
 use zeroize::Zeroizing;
+
+use crate::draft::Draft;
 
 /// Why an operation on the mounted vault failed.
 #[derive(Debug)]
@@ -36,10 +63,21 @@ pub enum FsError {
     NotADirectory,
     /// The entry is a folder, but a file was needed.
     IsADirectory,
+    /// An entry with that name already exists.
+    Exists,
+    /// A folder that isn't empty can't be deleted.
+    NotEmpty,
+    /// The name can't be used on Windows.
+    InvalidName,
+    /// Not allowed: replacing a folder or an open file, moving a folder
+    /// into itself.
+    Denied,
+    /// The entry was deleted.
+    Deleted,
     /// The vault data failed authentication or has an impossible shape.
     /// Never returned as data: the read fails instead.
     Damaged(String),
-    /// The vault's files couldn't be read.
+    /// The vault's files couldn't be read or written.
     Io(io::Error),
 }
 
@@ -50,6 +88,11 @@ impl std::fmt::Display for FsError {
             FsError::PathNotFound => write!(f, "path not found"),
             FsError::NotADirectory => write!(f, "not a folder"),
             FsError::IsADirectory => write!(f, "is a folder"),
+            FsError::Exists => write!(f, "already exists"),
+            FsError::NotEmpty => write!(f, "folder isn't empty"),
+            FsError::InvalidName => write!(f, "name not allowed"),
+            FsError::Denied => write!(f, "not allowed"),
+            FsError::Deleted => write!(f, "deleted"),
             FsError::Damaged(why) => write!(f, "damaged: {why}"),
             FsError::Io(e) => write!(f, "{e}"),
         }
@@ -62,6 +105,10 @@ impl From<io::Error> for FsError {
     fn from(e: io::Error) -> Self {
         FsError::Io(e)
     }
+}
+
+fn io_err(e: anyhow::Error) -> FsError {
+    FsError::Io(io::Error::other(format!("{e:#}")))
 }
 
 /// One entry of a mounted folder.
@@ -78,26 +125,146 @@ pub struct Node {
     pub modified: SystemTime,
     /// For a folder, the ID its entries are stored under.
     pub dir: Option<DirId>,
+    /// The folder holding this entry (the top folder holds itself).
+    pub parent: DirId,
 }
 
 impl Node {
     pub fn is_dir(&self) -> bool {
         self.kind == Kind::Folder
     }
+
+    /// A number that tells entries apart (Windows' file index), from where
+    /// the entry is stored. It changes when the entry is renamed.
+    pub fn index_number(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.path.hash(&mut h);
+        h.finish() >> 1
+    }
 }
 
 type Report = Box<dyn Fn(&str) + Send + Sync>;
 
-/// A read-only view of an open vault.
-pub struct ReadOnlyFs {
+/// A folder's entries, by folded name.
+type Listing = BTreeMap<String, Node>;
+
+struct Tree {
+    listings: HashMap<[u8; 16], Listing>,
+    /// Entries with open handles, by where they're stored.
+    open: HashMap<PathBuf, Arc<FileState>>,
+}
+
+/// What every handle on one entry shares.
+pub struct FileState {
+    inner: Mutex<FileInner>,
+}
+
+struct FileInner {
+    node: Node,
+    opens: usize,
+    deleted: bool,
+    /// The saved contents, opened on the first read.
+    reader: Option<OpenFile>,
+    /// Unsaved changes.
+    draft: Option<Draft>,
+}
+
+impl FileState {
+    fn new(node: Node) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(FileInner {
+                node,
+                opens: 0,
+                deleted: false,
+                reader: None,
+                draft: None,
+            }),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, FileInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The entry as it is now, unsaved changes included.
+    pub fn node(&self) -> Node {
+        self.lock().current()
+    }
+}
+
+impl FileInner {
+    fn current(&self) -> Node {
+        let mut node = self.node.clone();
+        if let Some(draft) = &self.draft {
+            node.size = draft.size();
+            node.modified = draft.set_modified.unwrap_or(draft.written);
+        }
+        node
+    }
+
+    fn live(&self) -> Result<(), FsError> {
+        if self.deleted {
+            Err(FsError::Deleted)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// An open vault, as a file system.
+pub struct VaultFs {
     vault: Mutex<Vault>,
     root: Node,
-    listings: Mutex<HashMap<[u8; 16], Arc<Vec<Node>>>>,
+    tree: Mutex<Tree>,
     report: Report,
 }
 
-impl ReadOnlyFs {
-    /// Wraps an open vault. `report` is told about each damaged entry once.
+/// The name kept for milestone 4's callers.
+pub type ReadOnlyFs = VaultFs;
+
+/// The entry named `name` in `listing`, ignoring case.
+fn find<'a>(listing: &'a Listing, name: &str) -> Option<&'a Node> {
+    listing.get(&fold(name))
+}
+
+/// Case folding for name comparison. Windows compares names by upper-casing
+/// each UTF-16 unit; Unicode upper-casing is the close equivalent here.
+fn fold(name: &str) -> String {
+    name.to_uppercase()
+}
+
+/// Splits `\a\b\c` into its parts.
+fn parts(path: &str) -> Vec<&str> {
+    path.split(['\\', '/']).filter(|p| !p.is_empty()).collect()
+}
+
+/// Whether Windows allows `name` as a file or folder name.
+fn valid_name(name: &str) -> bool {
+    vault::check_plain_name(name).is_ok()
+        && !name
+            .chars()
+            .any(|c| (c as u32) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        && !name.ends_with(['.', ' '])
+}
+
+/// The long-name file beside a stored entry, if its name is shortened.
+fn long_name_file(entry: &Path) -> Option<PathBuf> {
+    let name = entry.file_name()?.to_str()?;
+    let base = name.strip_suffix(FOLDER_SUFFIX).unwrap_or(name);
+    base.ends_with(lockbox_core::names::SHORTENED_SUFFIX)
+        .then(|| entry.with_file_name(format!("{base}{LONG_NAME_SUFFIX}")))
+}
+
+fn modified_of(path: &Path) -> SystemTime {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .unwrap_or_else(|_| SystemTime::now())
+}
+
+impl VaultFs {
+    /// Wraps an open vault. `report` is told about each damaged entry once,
+    /// and about changes that couldn't be saved.
     ///
     /// Refuses a vault with an unfinished lock or unlock: its folders are
     /// half moved, so what a mount showed would be incomplete.
@@ -122,11 +289,15 @@ impl ReadOnlyFs {
             size: 0,
             modified: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             dir: Some(DirId::ROOT),
+            parent: DirId::ROOT,
         };
         Ok(Self {
             vault: Mutex::new(vault),
             root,
-            listings: Mutex::new(HashMap::new()),
+            tree: Mutex::new(Tree {
+                listings: HashMap::new(),
+                open: HashMap::new(),
+            }),
             report: Box::new(report),
         })
     }
@@ -141,50 +312,79 @@ impl ReadOnlyFs {
         *self.lock_vault().header.vault_id()
     }
 
+    /// The folder the vault was locked from, from its `info` file.
+    pub fn original_path(&self) -> anyhow::Result<PathBuf> {
+        self.lock_vault().read_info()
+    }
+
+    /// Passes a problem to the `report` callback.
+    pub fn report_problem(&self, problem: &str) {
+        (self.report)(problem);
+    }
+
     /// The top folder.
     pub fn root(&self) -> &Node {
         &self.root
     }
 
-    fn lock_vault(&self) -> std::sync::MutexGuard<'_, Vault> {
-        // A panic while holding the lock leaves nothing half-changed: the
-        // vault is only read.
+    fn lock_vault(&self) -> MutexGuard<'_, Vault> {
+        // The vault itself holds no state that a panic could leave half
+        // changed: only the key and the name cipher.
         self.vault.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// The entries of `dir`, which must be a folder.
-    pub fn list(&self, dir: &Node) -> Result<Arc<Vec<Node>>, FsError> {
-        let id = dir.dir.ok_or(FsError::NotADirectory)?;
-        if let Some(found) = self
-            .listings
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id.0)
-        {
-            return Ok(found.clone());
-        }
-        let nodes = Arc::new(self.read_listing(&id)?);
-        let mut listings = self.listings.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(listings.entry(id.0).or_insert(nodes).clone())
+    fn lock_tree(&self) -> MutexGuard<'_, Tree> {
+        self.tree.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn read_listing(&self, id: &DirId) -> Result<Vec<Node>, FsError> {
-        let mut vault = self.lock_vault();
-        let entries = vault
-            .list(id)
-            .map_err(|e| FsError::Damaged(format!("{e:#}")))?;
-        let mut nodes = Vec::with_capacity(entries.len());
-        for entry in entries {
-            match self.node_for(&vault, entry) {
-                Ok(node) => nodes.push(node),
-                Err(why) => (self.report)(&why),
+    /// The entries of `dir`, which must be a folder, sorted by name.
+    pub fn list(&self, dir: &Node) -> Result<Vec<Node>, FsError> {
+        let id = dir.dir.ok_or(FsError::NotADirectory)?;
+        let mut tree = self.lock_tree();
+        self.ensure_listing(&mut tree, &id)?;
+        let mut nodes: Vec<Node> = tree.listings[&id.0].values().cloned().collect();
+        for node in &mut nodes {
+            if let Some(state) = tree.open.get(&node.path) {
+                *node = state.node();
             }
         }
         nodes.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(nodes)
     }
 
-    fn node_for(&self, vault: &Vault, entry: vault::Entry) -> Result<Node, String> {
+    fn ensure_listing(&self, tree: &mut Tree, id: &DirId) -> Result<(), FsError> {
+        if let std::collections::hash_map::Entry::Vacant(slot) = tree.listings.entry(id.0) {
+            slot.insert(self.read_listing(id)?);
+        }
+        Ok(())
+    }
+
+    fn read_listing(&self, id: &DirId) -> Result<Listing, FsError> {
+        let mut vault = self.lock_vault();
+        let entries = vault
+            .list(id)
+            .map_err(|e| FsError::Damaged(format!("{e:#}")))?;
+        let mut listing = Listing::new();
+        for entry in entries {
+            match self.node_for(&vault, entry, id) {
+                Ok(node) => {
+                    let key = fold(&node.name);
+                    if let Some(other) = listing.get(&key) {
+                        (self.report)(&format!(
+                            "skipped {:?}: its name differs only in case from {:?}",
+                            node.name, other.name
+                        ));
+                    } else {
+                        listing.insert(key, node);
+                    }
+                }
+                Err(why) => (self.report)(&why),
+            }
+        }
+        Ok(listing)
+    }
+
+    fn node_for(&self, vault: &Vault, entry: vault::Entry, parent: &DirId) -> Result<Node, String> {
         let shown = entry.path.display().to_string();
         let name = entry
             .name
@@ -205,6 +405,7 @@ impl ReadOnlyFs {
                     size,
                     modified,
                     dir: None,
+                    parent: *parent,
                 })
             }
             Kind::Folder => {
@@ -223,6 +424,7 @@ impl ReadOnlyFs {
                     size: 0,
                     modified,
                     dir: Some(dir),
+                    parent: *parent,
                 })
             }
         }
@@ -232,15 +434,23 @@ impl ReadOnlyFs {
     /// (a leading separator is allowed; empty means the top folder).
     /// Names are compared ignoring case, as Windows does.
     pub fn lookup(&self, path: &str) -> Result<Node, FsError> {
-        let parts: Vec<&str> = path.split(['\\', '/']).filter(|p| !p.is_empty()).collect();
+        let mut tree = self.lock_tree();
+        let node = self.lookup_in(&mut tree, &parts(path))?;
+        Ok(match tree.open.get(&node.path) {
+            Some(state) => state.node(),
+            None => node,
+        })
+    }
+
+    fn lookup_in(&self, tree: &mut Tree, parts: &[&str]) -> Result<Node, FsError> {
         let mut current = self.root.clone();
         for (i, part) in parts.iter().enumerate() {
             let last = i + 1 == parts.len();
-            if !current.is_dir() {
+            let Some(id) = current.dir else {
                 return Err(FsError::PathNotFound);
-            }
-            let listing = self.list(&current)?;
-            match find(&listing, part) {
+            };
+            self.ensure_listing(tree, &id)?;
+            match find(&tree.listings[&id.0], part) {
                 Some(node) => current = node.clone(),
                 None if last => return Err(FsError::NotFound),
                 None => return Err(FsError::PathNotFound),
@@ -249,7 +459,24 @@ impl ReadOnlyFs {
         Ok(current)
     }
 
-    /// Opens a file for reading.
+    /// The folder that would hold `path` (its listing loaded), and the new
+    /// entry's name.
+    fn parent_of<'p>(&self, tree: &mut Tree, path: &'p str) -> Result<(Node, &'p str), FsError> {
+        let parts = parts(path);
+        let (name, parents) = parts.split_last().ok_or(FsError::InvalidName)?;
+        let parent = match self.lookup_in(tree, parents) {
+            Ok(node) if node.is_dir() => node,
+            Ok(_) | Err(FsError::NotFound) => return Err(FsError::PathNotFound),
+            Err(e) => return Err(e),
+        };
+        if !valid_name(name) {
+            return Err(FsError::InvalidName);
+        }
+        self.ensure_listing(tree, parent.dir.as_ref().expect("a folder"))?;
+        Ok((parent, name))
+    }
+
+    /// Opens the saved contents of a file for reading.
     pub fn open(&self, node: &Node) -> Result<OpenFile, FsError> {
         if node.is_dir() {
             return Err(FsError::IsADirectory);
@@ -257,23 +484,447 @@ impl ReadOnlyFs {
         let vault = self.lock_vault();
         OpenFile::open(vault.key(), &node.path)
     }
-}
 
-/// The entry named `name` (ignoring case), preferring an exact match.
-fn find<'a>(listing: &'a [Node], name: &str) -> Option<&'a Node> {
-    if let Some(exact) = listing.iter().find(|n| n.name == name) {
-        return Some(exact);
+    /// Opens a handle on the entry at `path`. Every handle must be given
+    /// back to [`VaultFs::close`].
+    pub fn open_handle(&self, path: &str) -> Result<Arc<FileState>, FsError> {
+        let mut tree = self.lock_tree();
+        let node = self.lookup_in(&mut tree, &parts(path))?;
+        Ok(Self::register(&mut tree, node))
     }
-    let wanted = fold(name);
-    listing.iter().find(|n| fold(&n.name) == wanted)
-}
 
-/// Case folding for name comparison. Windows compares names by upper-casing
-/// each UTF-16 unit; Unicode upper-casing is the close equivalent here.
-fn fold(name: &str) -> String {
-    name.to_uppercase()
-}
+    fn register(tree: &mut Tree, node: Node) -> Arc<FileState> {
+        let state = tree
+            .open
+            .entry(node.path.clone())
+            .or_insert_with(|| FileState::new(node))
+            .clone();
+        state.lock().opens += 1;
+        state
+    }
 
+    /// Creates a file or folder at `path` and opens a handle on it.
+    pub fn create(&self, path: &str, kind: Kind) -> Result<Arc<FileState>, FsError> {
+        let mut tree = self.lock_tree();
+        let (parent, name) = self.parent_of(&mut tree, path)?;
+        let parent_id = parent.dir.expect("a folder");
+        if find(&tree.listings[&parent_id.0], name).is_some() {
+            return Err(FsError::Exists);
+        }
+        let node = {
+            let mut vault = self.lock_vault();
+            let target = vault.target(&parent_id, name, kind);
+            let side_exists = target.long_name.as_ref().is_some_and(|(p, _)| p.exists());
+            if target.path.exists() {
+                // An entry under that name that couldn't be listed (it was
+                // reported as damaged): leave it for `lockbox verify`.
+                return Err(FsError::Denied);
+            }
+            vault.ensure_storage(&parent_id).map_err(io_err)?;
+            let dir = match kind {
+                Kind::File => None,
+                Kind::Folder => {
+                    let id = DirId::generate().map_err(|e| FsError::Damaged(e.to_string()))?;
+                    vault.ensure_storage(&id).map_err(io_err)?;
+                    Some(id)
+                }
+            };
+            if let Some((side, encrypted)) = &target.long_name
+                && !side_exists
+            {
+                fsutil::write_atomic(side, encrypted.as_bytes()).map_err(io_err)?;
+            }
+            let contents = match &dir {
+                None => file::encrypt_bytes(vault.key(), &[]),
+                Some(id) => file::encrypt_bytes(vault.key(), &id.0),
+            }
+            .map_err(|e| FsError::Damaged(e.to_string()))?;
+            fsutil::write_atomic(&target.path, &contents).map_err(io_err)?;
+            Node {
+                name: name.to_string(),
+                kind,
+                modified: modified_of(&target.path),
+                path: target.path,
+                size: 0,
+                dir,
+                parent: parent_id,
+            }
+        };
+        if let Some(id) = node.dir {
+            tree.listings.insert(id.0, Listing::new());
+        }
+        tree.listings
+            .get_mut(&parent_id.0)
+            .expect("listed above")
+            .insert(fold(name), node.clone());
+        Ok(Self::register(&mut tree, node))
+    }
+
+    /// Gives a handle back. At the last close, unsaved changes are saved.
+    pub fn close(&self, state: &Arc<FileState>) {
+        let mut tree = self.lock_tree();
+        let mut inner = state.lock();
+        inner.opens = inner.opens.saturating_sub(1);
+        if inner.opens > 0 || inner.deleted {
+            return;
+        }
+        if inner.draft.is_some()
+            && let Err(e) = self.save(&mut inner)
+        {
+            (self.report)(&format!(
+                "changes to {:?} couldn't be saved: {e}",
+                inner.node.name
+            ));
+            if let Some(draft) = inner.draft.take() {
+                draft.discard();
+            }
+        }
+        inner.reader = None;
+        let node = inner.node.clone();
+        drop(inner);
+        if let Some(listing) = tree.listings.get_mut(&node.parent.0)
+            && let Some(listed) = listing.get_mut(&fold(&node.name))
+            && listed.path == node.path
+        {
+            *listed = node.clone();
+        }
+        if tree
+            .open
+            .get(&node.path)
+            .is_some_and(|s| Arc::ptr_eq(s, state))
+        {
+            tree.open.remove(&node.path);
+        }
+    }
+
+    fn save(&self, inner: &mut FileInner) -> Result<(), FsError> {
+        let Some(draft) = inner.draft.as_mut() else {
+            return Ok(());
+        };
+        let vault = self.lock_vault();
+        let (size, modified) = draft.commit(vault.key(), &inner.node.path)?;
+        drop(vault);
+        inner.draft = None;
+        inner.reader = None;
+        inner.node.size = size;
+        inner.node.modified = modified;
+        Ok(())
+    }
+
+    /// Saves a handle's unsaved changes (a flush, or the program closing
+    /// it). The changes stay unsaved if this fails.
+    pub fn flush(&self, state: &FileState) -> Result<(), FsError> {
+        let mut inner = state.lock();
+        if inner.deleted {
+            return Ok(());
+        }
+        self.save(&mut inner)
+    }
+
+    /// Like [`VaultFs::flush`], but reports a failure instead of returning
+    /// it (Windows' cleanup can't fail); the last close tries again.
+    pub fn save_quietly(&self, state: &FileState) {
+        if let Err(e) = self.flush(state) {
+            (self.report)(&format!(
+                "changes to {:?} couldn't be saved yet: {e}",
+                state.lock().node.name
+            ));
+        }
+    }
+
+    /// Saves every open file's changes (when the drive closes).
+    pub fn flush_all(&self) {
+        let states: Vec<Arc<FileState>> = self.lock_tree().open.values().cloned().collect();
+        for state in states {
+            self.save_quietly(&state);
+        }
+    }
+
+    /// Reads plain bytes at `offset`; fewer than asked only at the end.
+    pub fn read(&self, state: &FileState, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let mut inner = state.lock();
+        inner.live()?;
+        if inner.node.is_dir() {
+            return Err(FsError::IsADirectory);
+        }
+        if let Some(draft) = inner.draft.as_mut() {
+            return draft.read_at(offset, buf);
+        }
+        if inner.reader.is_none() {
+            let reader = self.open(&inner.node)?;
+            inner.reader = Some(reader);
+        }
+        inner.reader.as_ref().expect("opened").read_at(offset, buf)
+    }
+
+    fn draft<'a>(&self, inner: &'a mut FileInner) -> Result<&'a mut Draft, FsError> {
+        inner.live()?;
+        if inner.node.is_dir() {
+            return Err(FsError::IsADirectory);
+        }
+        if inner.draft.is_none() {
+            let vault = self.lock_vault();
+            let source = match inner.reader.take() {
+                Some(reader) => reader,
+                None => OpenFile::open(vault.key(), &inner.node.path)?,
+            };
+            let size = source.size();
+            let draft = Draft::new(vault.key(), &inner.node.path, Some(source), size)?;
+            inner.draft = Some(draft);
+        }
+        Ok(inner.draft.as_mut().expect("made above"))
+    }
+
+    /// Writes `data` at `offset` (or at the end, if `offset` is `None`).
+    /// With `no_grow` (Windows' paging writes), nothing past the end is
+    /// written. Returns how many bytes were written.
+    pub fn write(
+        &self,
+        state: &FileState,
+        offset: Option<u64>,
+        data: &[u8],
+        no_grow: bool,
+    ) -> Result<usize, FsError> {
+        let mut inner = state.lock();
+        let size = match &inner.draft {
+            Some(d) => d.size(),
+            None => inner.node.size,
+        };
+        let offset = offset.unwrap_or(size);
+        let len = if no_grow {
+            if offset >= size {
+                return Ok(0);
+            }
+            (data.len() as u64).min(size - offset) as usize
+        } else {
+            data.len()
+        };
+        if len == 0 {
+            inner.live()?;
+            return Ok(0);
+        }
+        self.draft(&mut inner)?.write_at(offset, &data[..len])?;
+        Ok(len)
+    }
+
+    /// Cuts or extends a file to `size` bytes.
+    pub fn set_size(&self, state: &FileState, size: u64) -> Result<(), FsError> {
+        let mut inner = state.lock();
+        let current = match &inner.draft {
+            Some(d) => d.size(),
+            None => inner.node.size,
+        };
+        if current == size {
+            return inner.live();
+        }
+        self.draft(&mut inner)?.set_size(size)
+    }
+
+    /// Sets the modified time shown for an entry.
+    pub fn set_modified(&self, state: &FileState, time: SystemTime) -> Result<(), FsError> {
+        let mut inner = state.lock();
+        inner.live()?;
+        if let Some(draft) = inner.draft.as_mut() {
+            draft.set_modified = Some(time);
+            return Ok(());
+        }
+        // A folder's time comes from its storage folder, which changes as
+        // its contents do; a time set on it is only shown while mounted.
+        if !inner.node.is_dir() {
+            let file = File::options().write(true).open(&inner.node.path)?;
+            file.set_modified(time)?;
+        }
+        inner.node.modified = time;
+        Ok(())
+    }
+
+    /// Whether an entry may be deleted: a folder must be empty.
+    pub fn can_delete(&self, state: &FileState) -> Result<(), FsError> {
+        let node = state.node();
+        if let Some(id) = node.dir {
+            if node.parent == id && node.name.is_empty() {
+                return Err(FsError::Denied);
+            }
+            let mut tree = self.lock_tree();
+            self.ensure_listing(&mut tree, &id)?;
+            if !tree.listings[&id.0].is_empty() {
+                return Err(FsError::NotEmpty);
+            }
+        }
+        Ok(())
+    }
+
+    /// Deletes the entry a handle is on (Windows' cleanup of its last
+    /// handle, after it was marked for deletion).
+    pub fn delete(&self, state: &Arc<FileState>) -> Result<(), FsError> {
+        let mut tree = self.lock_tree();
+        let mut inner = state.lock();
+        if inner.deleted {
+            return Ok(());
+        }
+        let node = inner.node.clone();
+        if node.name.is_empty() {
+            return Err(FsError::Denied);
+        }
+        if let Some(id) = node.dir {
+            self.ensure_listing(&mut tree, &id)?;
+            if !tree.listings[&id.0].is_empty() {
+                return Err(FsError::NotEmpty);
+            }
+        }
+        inner.reader = None;
+        if let Some(draft) = inner.draft.take() {
+            draft.discard();
+        }
+        fsutil::remove_file(&node.path).map_err(io_err)?;
+        if let Some(side) = long_name_file(&node.path) {
+            let _ = std::fs::remove_file(side);
+        }
+        if let Some(id) = node.dir {
+            let storage = self.lock_vault().storage_dir(&id);
+            // Only leftovers can be in it: temporary and long-name files.
+            if let Ok(items) = std::fs::read_dir(&storage) {
+                for item in items.flatten() {
+                    let _ = std::fs::remove_file(item.path());
+                }
+            }
+            let _ = std::fs::remove_dir(&storage);
+            tree.listings.remove(&id.0);
+        }
+        inner.deleted = true;
+        drop(inner);
+        if let Some(listing) = tree.listings.get_mut(&node.parent.0) {
+            let key = fold(&node.name);
+            if listing.get(&key).is_some_and(|n| n.path == node.path) {
+                listing.remove(&key);
+            }
+        }
+        if tree
+            .open
+            .get(&node.path)
+            .is_some_and(|s| Arc::ptr_eq(s, state))
+        {
+            tree.open.remove(&node.path);
+        }
+        Ok(())
+    }
+
+    /// Renames or moves the entry a handle is on to `new_path`. An existing
+    /// file there is replaced only if `replace` is set and nobody has it
+    /// open; a folder is never replaced.
+    pub fn rename(
+        &self,
+        state: &Arc<FileState>,
+        new_path: &str,
+        replace: bool,
+    ) -> Result<(), FsError> {
+        let mut tree = self.lock_tree();
+        let (new_parent, new_name) = self.parent_of(&mut tree, new_path)?;
+        let new_parent_id = new_parent.dir.expect("a folder");
+        let mut inner = state.lock();
+        inner.live()?;
+        let node = inner.node.clone();
+        if node.name.is_empty() {
+            return Err(FsError::Denied);
+        }
+        // A folder can't move into itself or anything inside it.
+        if let Some(id) = node.dir {
+            let mut walk = new_parent.clone();
+            loop {
+                if walk.dir == Some(id) {
+                    return Err(FsError::Denied);
+                }
+                if walk.name.is_empty() {
+                    break;
+                }
+                walk = self.parent_node(&mut tree, &walk)?;
+            }
+        }
+        let existing = find(&tree.listings[&new_parent_id.0], new_name)
+            .filter(|n| n.path != node.path)
+            .cloned();
+        if let Some(other) = &existing {
+            if !replace {
+                return Err(FsError::Exists);
+            }
+            if other.is_dir() || node.is_dir() {
+                return Err(FsError::Denied);
+            }
+            if tree.open.contains_key(&other.path) {
+                return Err(FsError::Denied);
+            }
+        }
+
+        let target = self
+            .lock_vault()
+            .target(&new_parent_id, new_name, node.kind);
+        if target.path != node.path {
+            if let Some((side, encrypted)) = &target.long_name {
+                fsutil::write_atomic(side, encrypted.as_bytes()).map_err(io_err)?;
+            }
+            // The saved version's reader holds the file open; let it go.
+            inner.reader = None;
+            fsutil::replace(&node.path, &target.path)?;
+            if let Some(other) = &existing
+                && other.path != target.path
+            {
+                fsutil::remove_file(&other.path).map_err(io_err)?;
+                if let Some(side) = long_name_file(&other.path) {
+                    let _ = std::fs::remove_file(side);
+                }
+            }
+            if let Some(old_side) = long_name_file(&node.path)
+                && Some(&old_side) != target.long_name.as_ref().map(|(p, _)| p)
+            {
+                let _ = std::fs::remove_file(old_side);
+            }
+        }
+
+        let mut moved = node.clone();
+        moved.name = new_name.to_string();
+        moved.path = target.path.clone();
+        moved.parent = new_parent_id;
+        inner.node = moved.clone();
+        let current = inner.current();
+        drop(inner);
+
+        if let Some(listing) = tree.listings.get_mut(&node.parent.0) {
+            listing.remove(&fold(&node.name));
+        }
+        let listing = tree
+            .listings
+            .get_mut(&new_parent_id.0)
+            .expect("listed above");
+        if let Some(other) = &existing {
+            listing.remove(&fold(&other.name));
+        }
+        let mut listed = current;
+        listed.path = moved.path.clone();
+        listing.insert(fold(new_name), listed);
+        if node.path != moved.path
+            && let Some(s) = tree.open.remove(&node.path)
+        {
+            tree.open.insert(moved.path, s);
+        }
+        Ok(())
+    }
+
+    /// The folder holding `node`.
+    fn parent_node(&self, tree: &mut Tree, node: &Node) -> Result<Node, FsError> {
+        if node.parent == DirId::ROOT {
+            return Ok(self.root.clone());
+        }
+        // Folders are few compared with files: find the one with that ID
+        // among the listings already read (a folder's parent was listed
+        // before the folder could be found).
+        for listing in tree.listings.values() {
+            if let Some(found) = listing.values().find(|n| n.dir == Some(node.parent)) {
+                return Ok(found.clone());
+            }
+        }
+        Err(FsError::PathNotFound)
+    }
+}
 /// An open vault file. Reads decrypt only the chunks they touch; the last
 /// chunk read is kept so small sequential reads don't decrypt it again.
 pub struct OpenFile {

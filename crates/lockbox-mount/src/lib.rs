@@ -1,31 +1,57 @@
-//! Shows an unlocked Lockbox vault as a drive through WinFsp.
+//! Shows an unlocked Lockbox vault as a drive or folder through WinFsp.
 //!
-//! - [`fs`]: a read-only view of an open vault (lookups, listings, and
-//!   reads that decrypt only the chunks they touch). No Windows code, so
-//!   it's tested everywhere.
-//! - [`Mount`] (Windows): serves that view on a drive letter.
+//! - [`fs`]: an open vault as a file system (lookups, listings, reads that
+//!   decrypt only the chunks they touch, and changes saved atomically
+//!   through drafts). No Windows code, so it's tested everywhere.
+//! - [`Mount`] (Windows): serves it on a drive letter or on a folder path,
+//!   normally the folder the vault was locked from.
 //! - [`mount_and_wait`], [`is_mounted`] and [`request_close`]: how the
 //!   command-line tool opens a vault, and how `lockbox lock` closes it
 //!   again from another process (a named event per vault).
-//!
-//! Milestone 4 is read-only; milestone 5 adds writing.
 
+mod draft;
 pub mod fs;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
 mod winfsp_host;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Result;
 
-pub use fs::ReadOnlyFs;
+pub use fs::{FileState, ReadOnlyFs, VaultFs};
 #[cfg(windows)]
 pub use win::{CloseSignal, winfsp_install_dir};
 #[cfg(windows)]
 pub use winfsp_host::Mount;
+
+/// Where to show an open vault.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MountAt {
+    /// A drive letter, or the highest free one.
+    Drive(Option<char>),
+    /// A folder path that doesn't exist yet, normally the folder the vault
+    /// was locked from. WinFsp creates it and removes it when the vault
+    /// closes.
+    Folder(PathBuf),
+}
+
+/// Removes a mount point a crashed `lockbox` left at `path`: a link folder
+/// that leads nowhere. Returns whether there was one. Anything else at
+/// `path` is left alone.
+pub fn remove_stale_mount_point(path: &Path) -> Result<bool> {
+    #[cfg(windows)]
+    {
+        win::remove_stale_mount_point(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(false)
+    }
+}
 
 /// Vault format version this mount layer understands.
 pub fn supported_format() -> u16 {
@@ -67,19 +93,14 @@ pub fn request_close(root: &Path) -> Result<bool> {
     }
 }
 
-/// Mounts `fs` read-only on `drive` (or the highest free letter), calls
-/// `on_mounted` with the mount point, then waits until Ctrl+C or
-/// [`request_close`] and unmounts.
-pub fn mount_and_wait(
-    fs: ReadOnlyFs,
-    drive: Option<char>,
-    on_mounted: impl FnOnce(&str),
-) -> Result<()> {
+/// Mounts `fs` at `at`, calls `on_mounted` with the mount point, then waits
+/// until Ctrl+C or [`request_close`], unmounts and saves anything unsaved.
+pub fn mount_and_wait(fs: VaultFs, at: MountAt, on_mounted: impl FnOnce(&str)) -> Result<()> {
     #[cfg(windows)]
     {
         // Claim the vault first, so it can't be mounted twice.
         let signal = CloseSignal::create(&fs.vault_id())?;
-        let mount = Mount::new(fs, drive)?;
+        let mount = Mount::new(fs, at)?;
         signal.catch_ctrl_c();
         on_mounted(mount.mount_point());
         signal.wait();
@@ -89,7 +110,7 @@ pub fn mount_and_wait(
     }
     #[cfg(not(windows))]
     {
-        let _ = (fs, drive, on_mounted);
+        let _ = (fs, at, on_mounted);
         anyhow::bail!(
             "opening a vault as a drive needs Windows with WinFsp. To decrypt it back into a \
              normal folder instead, use `lockbox unlock --extract`"

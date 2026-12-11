@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use lockbox_core::{DirId, KdfParams, RecoveryKey, VaultHeader, file};
-use lockbox_mount::ReadOnlyFs;
+use lockbox_mount::VaultFs;
 use lockbox_vault::vault::{self, Kind, Vault};
 
 pub const PASSWORD: &[u8] = b"mount test password";
@@ -118,15 +118,15 @@ pub fn build(dir: &Path) -> TestVault {
 }
 
 /// Opens a test vault read-only, collecting what it reports as damaged.
-pub fn open(root: &Path) -> (ReadOnlyFs, Arc<Mutex<Vec<String>>>) {
+pub fn open(root: &Path) -> (VaultFs, Arc<Mutex<Vec<String>>>) {
     let reports = Arc::new(Mutex::new(Vec::new()));
     let sink = reports.clone();
     let vault = Vault::open(root, PASSWORD).unwrap();
-    let fs = ReadOnlyFs::new(vault, move |r| sink.lock().unwrap().push(r.to_string())).unwrap();
+    let fs = VaultFs::new(vault, move |r| sink.lock().unwrap().push(r.to_string())).unwrap();
     (fs, reports)
 }
 
 /// The vault file that stores `rel`'s contents.
-pub fn stored_path(fs: &ReadOnlyFs, rel: &str) -> PathBuf {
+pub fn stored_path(fs: &VaultFs, rel: &str) -> PathBuf {
     fs.lookup(rel).unwrap().path
 }
