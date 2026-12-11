@@ -7,12 +7,14 @@ it) against an open Lockbox vault, then locks and verifies the vault.
 winfsp-tests is downloaded from the WinFsp release ($TestsZip). It runs in
 "--external --resilient" mode, which tests whatever file system the current
 folder is on (here: an open vault on a drive letter), the same way WinFsp's
-own CI tests NTFS and its samples.
+own CI tests NTFS and its samples. Each test runs on its own in a fresh
+folder, because the test program stops at the first failed check.
 
 Tests the mount doesn't support on purpose (security descriptors, alternate
 data streams, attributes other than the modified time, short names, reparse
 points, ...) are listed in tools/winfsp-tests-exclusions.txt with the reason
-for each; everything else must pass.
+for each; everything else must pass. Excluded tests still run, and the
+log says when one passes.
 
 The full output is saved to <Work>\winfsp-tests.log (and fsbench-*.log).
 
@@ -80,17 +82,36 @@ function Invoke-WithTimeout([string]$Exe, [string[]]$Arguments, [string]$Dir, [s
 }
 
 $failed = [System.Collections.Generic.List[string]]::new()
+$results = [System.Collections.Generic.List[object]]::new()
 try {
-    $testDir = Join-Path $open.MountPoint 'winfsp-tests'
-    New-Item -ItemType Directory -Path $testDir | Out-Null
-    $arguments = @('--external', '--resilient') + ($exclusions | ForEach-Object { "-$_" })
-    Write-Host "winfsp-tests-x64 $($arguments -join ' ')"
-    $run = Invoke-WithTimeout $testsExe.FullName $arguments $testDir (Join-Path $Work 'winfsp-tests.log') $TimeoutMinutes
-    Write-Host $run.Output
-    $kos = @($run.Output -split "`r?`n" | Where-Object { $_ -match '\bKO\b' })
-    if (-not $run.Finished) { $failed.Add("winfsp-tests didn't finish in $TimeoutMinutes minutes") }
-    elseif ($run.ExitCode -ne 0 -or $kos) {
-        $failed.Add("winfsp-tests failed (exit $($run.ExitCode)):`n$($kos -join "`n")")
+    # Each test runs on its own, in its own fresh folder, so one failure
+    # (the test program stops at its first failed check) doesn't hide the
+    # rest, and a hang only costs that test.
+    $listed = Invoke-WithTimeout $testsExe.FullName @('--list') $Work (Join-Path $Work 'winfsp-tests-list.log') 2
+    $names = @($listed.Output -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -match '^\w+$' })
+    if (-not $names) { throw "winfsp-tests --list printed no test names:`n$($listed.Output)" }
+    Write-Host "$($names.Count) tests"
+    $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
+    $log = Join-Path $Work 'winfsp-tests.log'
+    Set-Content -Path $log -Value ''
+    $n = 0
+    foreach ($name in $names) {
+        $n++
+        if ($open.Process.HasExited) { $failed.Add("the vault closed by itself before $name"); break }
+        if ((Get-Date) -gt $deadline) { $failed.Add("ran out of time before $name"); break }
+        $expected = [bool]($exclusions | Where-Object { $name -like $_ })
+        $testDir = Join-Path $open.MountPoint "t$n"
+        New-Item -ItemType Directory -Path $testDir | Out-Null
+        $run = Invoke-WithTimeout $testsExe.FullName @('--external', '--resilient', $name) $testDir (Join-Path $Work "winfsp-test.log") 5
+        Add-Content -Path $log -Value "== $name (exit $($run.ExitCode))`n$($run.Output)"
+        $outcome = if (-not $run.Finished) { 'hung' }
+                   elseif ($run.ExitCode -eq 0 -and $run.Output -notmatch '\bKO\b') { 'ok' }
+                   else { 'failed' }
+        $detail = (@($run.Output -split "`r?`n" | Where-Object { $_ -match 'KO|ASSERT|Assertion|\.c\(' }) -join ' ').Trim()
+        $results.Add([pscustomobject]@{ Name = $name; Outcome = $outcome; Expected = $expected; Detail = $detail })
+        Write-Host ("{0,-40} {1}{2} {3}" -f $name, $outcome, $(if ($expected) { ' (expected)' } else { '' }), $detail)
+        if ($outcome -ne 'ok' -and -not $expected) { $failed.Add("$name $outcome $detail") }
+        if ($outcome -eq 'ok' -and $expected) { Write-Host "  $name passes now; it can come off the exclusions list" }
     }
 
     if ($fsbench) {
@@ -115,8 +136,11 @@ Write-Host $v.StdOut $v.StdErr
 if ($v.ExitCode -ne 0) { $failed.Add('lockbox verify failed after the tests') }
 
 if ($env:GITHUB_STEP_SUMMARY) {
-    $summary = if ($failed.Count) { "### WinFsp tests: failed`n`n``````n$($failed -join "`n")`n``````" } else { '### WinFsp tests: passed' }
-    Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value "$summary`n`nExcluded: $($exclusions -join ', ')"
+    $ok = @($results | Where-Object Outcome -eq 'ok').Count
+    $lines = @("### WinFsp tests: $ok of $($results.Count) passed", '', '| Test | Result | Excluded | Detail |', '| --- | --- | --- | --- |')
+    $lines += $results | Where-Object { $_.Outcome -ne 'ok' } | ForEach-Object { "| $($_.Name) | $($_.Outcome) | $($_.Expected) | $($_.Detail -replace '\|', '/') |" }
+    if ($failed.Count) { $lines += '', '```', ($failed -join "`n"), '```' }
+    Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
 }
 if ($failed.Count) { throw ($failed -join "`n") }
 Write-Host 'WinFsp tests passed.'

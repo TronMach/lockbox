@@ -5,7 +5,7 @@ the same work in a plain folder, then lock, verify and extract.
 
 .DESCRIPTION
 1. Locks an empty-ish folder into a vault and opens it again at its folder
-   path with `lockbox unlock` (in the background).
+   path with `lockbox unlock` (in the background), or on -Drive.
 2. Runs the same workload in a plain folder and in the open vault:
    - `git clone` of a mid-sized public repository (full history), `git fsck`;
    - checkout loops between tags with `git status`;
@@ -38,7 +38,9 @@ param(
     [string]$Source = '',
     [int]$Loops = 5,
     # Keep the work folder afterwards (it's removed on success otherwise).
-    [switch]$Keep
+    [switch]$Keep,
+    # Open the vault on this drive letter (like V:) instead of at its folder.
+    [string]$Drive = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -133,7 +135,7 @@ function Invoke-Workload([string]$Side, [string]$Dir) {
     }
 }
 
-# 1. A vault, open at its folder's path.
+# 1. A vault, open at its folder's path (or on -Drive).
 $folder = Join-Path $Work 'Vaulted'
 $vault = "$folder.lockbox"
 $plain = Join-Path $Work 'Plain'
@@ -144,14 +146,22 @@ New-Item -ItemType Directory -Path $folder, $plain | Out-Null
 Set-Content -Path (Join-Path $folder 'seed.txt') -Value 'locked before the load test'
 $r = Invoke-Lockbox -Exe $Lockbox -Arguments @('lock', $folder, '--recovery-key-out', (Join-Path $Work 'recovery.txt')) -InputText "$password`n$password`n"
 Assert-LockboxOk $r 'lock'
-$open = Start-LockboxUnlock -Exe $Lockbox -Vault $vault -Password $password
-if ($open.MountPoint -ne $folder) { throw "the vault opened at $($open.MountPoint), not $folder" }
+if ($Drive) {
+    $Drive = $Drive.TrimEnd('\').ToUpperInvariant()
+    $open = Start-LockboxUnlock -Exe $Lockbox -Vault $vault -Password $password -Extra @('--drive', $Drive)
+    $inVault = "$Drive\"
+    if (-not $open.MountPoint.StartsWith($Drive)) { throw "the vault opened at $($open.MountPoint), not $Drive" }
+} else {
+    $open = Start-LockboxUnlock -Exe $Lockbox -Vault $vault -Password $password
+    $inVault = $folder
+    if ($open.MountPoint -ne $folder) { throw "the vault opened at $($open.MountPoint), not $folder" }
+}
 
 # 2. The same work on both sides.
 $closed = $false
 try {
     $plainResult = Invoke-Workload 'plain' $plain
-    $vaultResult = Invoke-Workload 'vault' $folder
+    $vaultResult = Invoke-Workload 'vault' $inVault
 
     # 3. Same results.
     foreach ($k in $plainResult.Keys) {
@@ -163,7 +173,7 @@ try {
 
     # 4. Manifest, lock, verify, extract, compare.
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $manifest = Get-TreeManifest $folder
+    $manifest = Get-TreeManifest $inVault
     $timings.Add([pscustomobject]@{ Side = 'vault'; Step = "hash every file ($(@($manifest).Count) entries)"; Seconds = [math]::Round($sw.Elapsed.TotalSeconds, 1) })
     $sw.Restart()
     $stderr = Close-LockboxVault -Exe $Lockbox -Vault $vault -Unlocked $open

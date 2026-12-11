@@ -480,10 +480,22 @@ impl Mount {
             }
             MountAt::Folder(path) => {
                 win::prepare_folder_mount_point(&path)?;
+                if mount_manager_trial() == Some("mkdir") {
+                    std::fs::create_dir(&path)?;
+                }
                 path.to_str()
                     .ok_or_else(|| anyhow!("the folder's path isn't valid Unicode"))?
                     .to_string()
             }
+        };
+        // A trial for milestone 7 (see docs/STATUS.md): with
+        // LOCKBOX_MOUNT_MANAGER set, mount through Windows' Mount Manager
+        // (WinFsp's "\\.\" form, which needs administrator rights), so
+        // programs that ask Windows for a file's full path get one.
+        let winfsp_point = if mount_manager_trial().is_some() {
+            format!("\\\\.\\{mount_point}")
+        } else {
+            mount_point.clone()
         };
 
         let id = fs.vault_id();
@@ -500,7 +512,12 @@ impl Mount {
             .case_preserved_names(true)
             .unicode_on_disk(true)
             .persistent_acls(true)
-            .post_cleanup_when_modified_only(true);
+            .post_cleanup_when_modified_only(true)
+            // Windows keeps what programs write in its cache and hands it
+            // over later; this makes it hand everything over before a
+            // closed file is saved, so a file is saved by the time the
+            // program's close returns (a kill right after can't lose it).
+            .flush_and_purge_on_cleanup(true);
 
         let fs = Arc::new(fs);
         let context = LockboxFs {
@@ -509,8 +526,8 @@ impl Mount {
         };
         let mut host = FileSystemHost::<LockboxFs, FineGuard>::new(params, context)
             .map_err(|e| anyhow!("WinFsp couldn't create the drive: {e}"))?;
-        host.mount(&mount_point)
-            .map_err(|e| anyhow!("WinFsp couldn't mount {mount_point}: {e}"))?;
+        host.mount(&winfsp_point)
+            .map_err(|e| anyhow!("WinFsp couldn't mount {winfsp_point}: {e}"))?;
         if let Err(e) = host.start() {
             host.unmount();
             bail!("WinFsp couldn't start serving {mount_point}: {e}");
@@ -526,6 +543,14 @@ impl Mount {
     pub fn mount_point(&self) -> &str {
         &self.mount_point
     }
+}
+
+/// The value of LOCKBOX_MOUNT_MANAGER, if set (a trial, not a setting).
+fn mount_manager_trial() -> Option<&'static str> {
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VALUE
+        .get_or_init(|| std::env::var("LOCKBOX_MOUNT_MANAGER").ok())
+        .as_deref()
 }
 
 impl Drop for Mount {
