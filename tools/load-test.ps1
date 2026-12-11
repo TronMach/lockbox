@@ -112,7 +112,10 @@ function Invoke-Workload([string]$Side, [string]$Dir) {
         $result['head'] = (git rev-parse HEAD).Trim()
         $result['index'] = (git ls-files -s | Out-String)
         $result['status'] = (git status --porcelain | Out-String)
-        $result['tree'] = (Get-ChildItem -Recurse -File -Exclude .git | Where-Object { $_.FullName -notmatch '\\\.git\\' } | Measure-Object -Property Length -Sum).Sum
+        # Every file outside .git with its length, as listed by Windows.
+        $here = (Get-Location).ProviderPath.TrimEnd('\\')
+        $result['tree'] = (Get-ChildItem -Recurse -File -Force | Where-Object { $_.FullName -notmatch '\\\.git\\' } |
+            ForEach-Object { "$($_.FullName.Substring($here.Length + 1)) $($_.Length)" } | Sort-Object | Out-String)
         Set-Location ..
 
         if ($Source) {
@@ -166,7 +169,11 @@ try {
     # 3. Same results.
     foreach ($k in $plainResult.Keys) {
         if ($plainResult[$k] -ne $vaultResult[$k]) {
-            throw "'$k' differs between the plain folder and the vault:`nplain: $($plainResult[$k])`nvault: $($vaultResult[$k])"
+            $p = @("$($plainResult[$k])" -split "`r?`n")
+            $v = @("$($vaultResult[$k])" -split "`r?`n")
+            $diff = Compare-Object $p $v | Select-Object -First 40 |
+                ForEach-Object { "$(if ($_.SideIndicator -eq '<=') { 'plain' } else { 'vault' }): $($_.InputObject)" }
+            throw "'$k' differs between the plain folder and the vault:`n$($diff -join "`n")"
         }
     }
     Write-Host 'The plain folder and the vault gave the same results.'

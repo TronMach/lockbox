@@ -147,6 +147,19 @@ impl LockboxFs {
         }
     }
 
+    /// Tells Windows the entry's full name in the case the vault keeps,
+    /// whatever case the program typed. Without it Windows reports names
+    /// in upper case (a file's full path, change notifications).
+    fn set_stored_name(&self, file_name: &U16CStr, info: &mut OpenFileInfo) {
+        let Ok(stored) = self.fs.stored_path(&Self::path(file_name)) else {
+            return;
+        };
+        let wide: Vec<u16> = stored.encode_utf16().collect();
+        if wide.len() * 2 <= usize::from(info.normalized_name_size()) {
+            info.set_normalized_name(&wide, None);
+        }
+    }
+
     fn handle(&self, state: Arc<FileState>, info: &mut FileInfo) -> Handle {
         fill_info(&state.node(), info);
         Handle {
@@ -197,6 +210,7 @@ impl FileSystemContext for LockboxFs {
             self.fs.close(&state);
             return Err(status(code));
         }
+        self.set_stored_name(file_name, file_info);
         Ok(self.handle(state, file_info.as_mut()))
     }
 
@@ -221,6 +235,7 @@ impl FileSystemContext for LockboxFs {
             .fs
             .create(&Self::path(file_name), kind)
             .map_err(to_fsp)?;
+        self.set_stored_name(file_name, file_info);
         Ok(self.handle(state, file_info.as_mut()))
     }
 

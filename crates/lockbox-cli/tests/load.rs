@@ -74,6 +74,17 @@ fn wait_until_gone(path: &Path) {
 struct Versions {
     saved: Vec<u8>,
     writing: Option<Vec<u8>>,
+    /// Every version written, for the message if a check fails: round,
+    /// how it was written, a hash of the bytes, the length, and whether
+    /// the write returned success.
+    history: Vec<(u64, &'static str, u64, usize, bool)>,
+}
+
+fn hash(data: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut h);
+    h.finish()
 }
 
 const SMALL_FILES: usize = 120;
@@ -124,6 +135,7 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
         model.insert(
             i,
             Versions {
+                history: vec![(0, "made before locking", hash(&data), data.len(), true)],
                 saved: data,
                 writing: None,
             },
@@ -141,6 +153,7 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
         seed
     };
 
+    let mut last_stderr = String::new();
     for round in 0..rounds {
         let (mut child, shown) = unlock(&env, &v);
         assert_eq!(shown, folder);
@@ -159,10 +172,35 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
             } else if versions.writing.as_ref() == Some(&now) {
                 versions.saved = now;
             } else {
+                let h = hash(&now);
+                let history: Vec<String> = versions
+                    .history
+                    .iter()
+                    .rev()
+                    .take(8)
+                    .map(|(r, how, vh, len, ok)| {
+                        format!(
+                            "  round {r}, {how}, {len} bytes, {}{}",
+                            if *ok {
+                                "returned success"
+                            } else {
+                                "failed or cut off"
+                            },
+                            if *vh == h {
+                                "  <- what the file holds"
+                            } else {
+                                ""
+                            }
+                        )
+                    })
+                    .collect();
                 panic!(
-                    "round {round}: {} is neither its saved nor its new version ({} bytes)",
+                    "round {round}: {} is neither its saved nor its new version ({} bytes); \
+                     its versions, newest first:\n{}\nwhat the killed mount said:\n{}",
                     rel_name(*i),
-                    now.len()
+                    now.len(),
+                    history.join("\n"),
+                    last_stderr
                 );
             }
             versions.writing = None;
@@ -198,10 +236,16 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
                         (rng() % 300_000) as usize
                     };
                     let data = noise(len, rng());
+                    let in_place = rng() % 2 == 0;
+                    let how = if in_place {
+                        "in place"
+                    } else {
+                        "save by rename"
+                    };
                     shared.lock().unwrap().get_mut(&i).unwrap().writing = Some(data.clone());
                     let path = folder.join(rel_name(i));
                     // Half the time in place, half the way editors save.
-                    let result = if rng() % 2 == 0 {
+                    let result = if in_place {
                         fs::write(&path, &data)
                     } else {
                         let tmp = path.with_extension("saving");
@@ -209,6 +253,8 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
                     };
                     let mut m = shared.lock().unwrap();
                     let v = m.get_mut(&i).unwrap();
+                    v.history
+                        .push((round, how, hash(&data), data.len(), result.is_ok()));
                     match result {
                         Ok(()) => {
                             v.saved = data;
@@ -225,6 +271,14 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
         std::thread::sleep(Duration::from_millis(200 + next() % 1500));
         child.kill().unwrap();
         child.wait().unwrap();
+        last_stderr.clear();
+        if let Some(mut err) = child.stderr.take() {
+            use std::io::Read;
+            let _ = err.read_to_string(&mut last_stderr);
+        }
+        for line in last_stderr.lines().filter(|l| l.contains("couldn't")) {
+            println!("round {round}: the mount said: {line}");
+        }
         for writer in writers {
             writer.join().unwrap();
         }

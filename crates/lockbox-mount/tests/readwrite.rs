@@ -639,3 +639,22 @@ fn saving_a_file_of_many_chunks_keeps_every_byte() {
     assert_eq!(files["many.bin"], model);
     assert!(leftovers(&tv.root).is_empty());
 }
+
+#[test]
+fn full_names_come_back_in_the_case_they_were_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let (fs, _) = common::open(&tv.root);
+    let made = fs.create("Sub/Deeper/New File.TXT", Kind::File).unwrap();
+    fs.close(&made);
+    assert_eq!(
+        fs.stored_path("SUB\\deeper\\new file.txt").unwrap(),
+        "\\sub\\deeper\\New File.TXT"
+    );
+    assert_eq!(fs.stored_path("").unwrap(), "\\");
+    assert_eq!(fs.stored_path("\\").unwrap(), "\\");
+    assert!(matches!(
+        fs.stored_path("sub\\missing"),
+        Err(FsError::NotFound)
+    ));
+}

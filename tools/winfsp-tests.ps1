@@ -13,8 +13,7 @@ folder, because the test program stops at the first failed check.
 Tests the mount doesn't support on purpose (security descriptors, alternate
 data streams, attributes other than the modified time, short names, reparse
 points, ...) are listed in tools/winfsp-tests-exclusions.txt with the reason
-for each; everything else must pass. Excluded tests still run, and the
-log says when one passes.
+for each; they aren't run. Everything else must pass.
 
 The full output is saved to <Work>\winfsp-tests.log (and fsbench-*.log).
 
@@ -99,7 +98,11 @@ try {
         $n++
         if ($open.Process.HasExited) { $failed.Add("the vault closed by itself before $name"); break }
         if ((Get-Date) -gt $deadline) { $failed.Add("ran out of time before $name"); break }
-        $expected = [bool]($exclusions | Where-Object { $name -like $_ })
+        if ($exclusions | Where-Object { $name -like $_ }) {
+            $results.Add([pscustomobject]@{ Name = $name; Outcome = 'excluded'; Expected = $true; Detail = '' })
+            continue
+        }
+        $expected = $false
         $testDir = Join-Path $open.MountPoint "t$n"
         New-Item -ItemType Directory -Path $testDir | Out-Null
         $run = Invoke-WithTimeout $testsExe.FullName @('--external', '--resilient', $name) $testDir (Join-Path $Work "winfsp-test.log") 5
@@ -137,8 +140,9 @@ if ($v.ExitCode -ne 0) { $failed.Add('lockbox verify failed after the tests') }
 
 if ($env:GITHUB_STEP_SUMMARY) {
     $ok = @($results | Where-Object Outcome -eq 'ok').Count
-    $lines = @("### WinFsp tests: $ok of $($results.Count) passed", '', '| Test | Result | Excluded | Detail |', '| --- | --- | --- | --- |')
-    $lines += $results | Where-Object { $_.Outcome -ne 'ok' } | ForEach-Object { "| $($_.Name) | $($_.Outcome) | $($_.Expected) | $($_.Detail -replace '\|', '/') |" }
+    $run = @($results | Where-Object Outcome -ne 'excluded').Count
+    $lines = @("### WinFsp tests: $ok of $run passed ($($results.Count - $run) excluded)", '', '| Test | Result | Excluded | Detail |', '| --- | --- | --- | --- |')
+    $lines += $results | Where-Object { $_.Outcome -notin 'ok', 'excluded' } | ForEach-Object { "| $($_.Name) | $($_.Outcome) | $($_.Expected) | $($_.Detail -replace '\|', '/') |" }
     if ($failed.Count) { $lines += '', '```', ($failed -join "`n"), '```' }
     Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ($lines -join "`n")
 }

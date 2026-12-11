@@ -525,6 +525,24 @@ impl VaultFs {
         OpenFile::open(vault.key(), &node.path)
     }
 
+    /// `path` with every name as the vault keeps it (the case it was
+    /// created with), from the top folder: `\Folder\File.txt`, or `\`.
+    /// Windows asks for this to report a file's full path.
+    pub fn stored_path(&self, path: &str) -> Result<String, FsError> {
+        let mut tree = self.lock_tree();
+        let parts = parts(path);
+        let mut out = String::new();
+        for i in 1..=parts.len() {
+            let node = self.lookup_in(&mut tree, &parts[..i])?;
+            out.push('\\');
+            out.push_str(&node.name);
+        }
+        if out.is_empty() {
+            out.push('\\');
+        }
+        Ok(out)
+    }
+
     /// Opens a handle on the entry at `path`. Every handle must be given
     /// back to [`VaultFs::close`].
     pub fn open_handle(&self, path: &str) -> Result<Arc<FileState>, FsError> {
