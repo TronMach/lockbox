@@ -575,3 +575,32 @@ proptest! {
         prop_assert!(leftovers(&tv.root).is_empty());
     }
 }
+
+#[test]
+fn stray_temporary_files_are_removed_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let (fs, _) = common::open(&tv.root);
+    let top = fs.root().path.clone();
+    let deeper = fs
+        .lookup("sub/deeper/odd.bin")
+        .unwrap()
+        .path
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    // What a killed mount leaves: a draft beside its entry, and the
+    // temporary file of an interrupted create.
+    let entry = fs.lookup("big.bin").unwrap().path;
+    let draft = lockbox_vault::fsutil::with_suffix(&entry, ".0123456789abcdef.tmp");
+    fs::write(&draft, noise(1000, 5)).unwrap();
+    fs::write(deeper.join("abc.tmp"), b"half a create").unwrap();
+    assert_eq!(fs.remove_stray_temporary_files(), 2);
+    assert!(!draft.exists());
+    assert!(!deeper.join("abc.tmp").exists());
+    assert_eq!(fs.remove_stray_temporary_files(), 0);
+    drop(fs);
+    let (files, _) = contents(&tv.root);
+    assert_eq!(files, tv.files);
+    assert!(top.is_dir());
+}

@@ -1,0 +1,4 @@
+# winfsp-tests cases skipped against a Lockbox vault (tools/winfsp-tests.ps1).
+# One test name per line (wildcards allowed), then "#" and why. Every other
+# test must pass. Keep this list to features the vault doesn't keep on
+# purpose (see docs/STATUS.md, "Kept" and "Not kept").

@@ -41,6 +41,67 @@ jobs:
           LOCKBOX_REQUIRE_WINFSP: "1"
         run: cargo test --workspace --locked
 
+  load:
+    # Milestone 6's heavy-load gate: everything in docs/load-test.md that
+    # can run on a CI machine. Each step runs even if an earlier one failed,
+    # so one run shows every problem.
+    name: Heavy load (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 150
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      LOCKBOX_REQUIRE_WINFSP: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The load test clones this repository into a vault.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install WinFsp
+        run: choco install winfsp -y --no-progress
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: load
+      - name: Long paths for git
+        run: git config --global core.longpaths true
+      - name: Build the tool (release)
+        run: cargo build --release --locked -p lockbox-cli
+      - name: Save cost by file size
+        if: success() || failure()
+        run: cargo test --release --locked -p lockbox-mount --test save_cost -- --ignored --nocapture
+      - name: Random-operation exerciser on the real mount (3 seeds)
+        if: success() || failure()
+        shell: pwsh
+        env:
+          LOCKBOX_EXERCISE_STEPS: "3000"
+        run: |
+          foreach ($seed in 11, 22, 33) {
+            $env:LOCKBOX_EXERCISE_SEED = "$seed"
+            cargo test --release --locked -p lockbox-mount --test exerciser -- --nocapture
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Kill loop under load
+        if: success() || failure()
+        env:
+          LOCKBOX_KILL_ROUNDS: "25"
+        run: cargo test --release --locked -p lockbox-cli --test load -- --ignored --nocapture
+      - name: git and cargo inside a vault, compared with a plain folder
+        if: success() || failure()
+        shell: pwsh
+        run: ./tools/load-test.ps1 -Lockbox target/release/lockbox.exe -Work "$env:RUNNER_TEMP/load" -Source "$env:GITHUB_WORKSPACE"
+      - name: WinFsp's own tests against a vault
+        if: success() || failure()
+        shell: pwsh
+        run: ./tools/winfsp-tests.ps1 -Lockbox target/release/lockbox.exe -Work "$env:RUNNER_TEMP/winfsp"
+      - name: Keep the logs
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: load-logs
+          path: |
+            ${{ runner.temp }}/winfsp/*.log
+          if-no-files-found: ignore
+
   deny:
     name: Licences and advisories (cargo deny)
     runs-on: windows-latest

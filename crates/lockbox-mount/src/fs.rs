@@ -317,6 +317,46 @@ impl VaultFs {
         self.lock_vault().read_info()
     }
 
+    /// Removes the `*.tmp` files a killed mount (or an interrupted rename
+    /// or create) left in the vault's storage folders, and returns how many.
+    /// Readers already ignore them; this only stops them piling up. Call it
+    /// only while this view owns the vault (after the mount claimed it, and
+    /// before any file is opened), since an open file's unsaved changes are
+    /// a `*.tmp` too.
+    pub fn remove_stray_temporary_files(&self) -> usize {
+        let dirs = match self.lock_vault().all_storage_dirs() {
+            Ok(dirs) => dirs,
+            Err(e) => {
+                (self.report)(&format!(
+                    "couldn't look for leftover temporary files: {e:#}"
+                ));
+                return 0;
+            }
+        };
+        let mut removed = 0;
+        for dir in dirs {
+            let Ok(items) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for item in items.flatten() {
+                let is_tmp = item
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with(vault::TMP_SUFFIX));
+                if is_tmp && item.file_type().is_ok_and(|t| t.is_file()) {
+                    match fsutil::remove_file(&item.path()) {
+                        Ok(()) => removed += 1,
+                        Err(e) => (self.report)(&format!(
+                            "couldn't remove leftover {}: {e:#}",
+                            item.path().display()
+                        )),
+                    }
+                }
+            }
+        }
+        removed
+    }
+
     /// Passes a problem to the `report` callback.
     pub fn report_problem(&self, problem: &str) {
         (self.report)(problem);
