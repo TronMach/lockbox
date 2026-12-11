@@ -604,3 +604,38 @@ fn stray_temporary_files_are_removed_and_nothing_else() {
     assert_eq!(files, tv.files);
     assert!(top.is_dir());
 }
+
+#[test]
+fn saving_a_file_of_many_chunks_keeps_every_byte() {
+    // Saving re-encrypts in rounds of 64 chunks on several threads; a file
+    // of 3 rounds with changes, a cut and a gap in different rounds checks
+    // the pieces land in order.
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let (fs, _) = common::open(&tv.root);
+    let mut model = noise(150 * CHUNK + 777, 31);
+    write_file(&fs, "many.bin", &model);
+
+    let state = fs.open_handle("many.bin").unwrap();
+    for (chunk, seed) in [(3usize, 1u64), (70, 2), (129, 3)] {
+        let at = chunk * CHUNK + 123;
+        let patch = noise(CHUNK + 10, seed);
+        fs.write(&state, Some(at as u64), &patch, false).unwrap();
+        model[at..at + patch.len()].copy_from_slice(&patch);
+    }
+    let cut = 100 * CHUNK + 5;
+    fs.set_size(&state, cut as u64).unwrap();
+    model.truncate(cut);
+    let far = 190 * CHUNK + 9;
+    fs.write(&state, Some(far as u64), b"end", false).unwrap();
+    model.resize(far, 0);
+    model.extend_from_slice(b"end");
+    fs.flush(&state).unwrap();
+    assert_eq!(read_handle(&fs, &state), model);
+    fs.close(&state);
+    drop(fs);
+
+    let (files, _) = contents(&tv.root);
+    assert_eq!(files["many.bin"], model);
+    assert!(leftovers(&tv.root).is_empty());
+}

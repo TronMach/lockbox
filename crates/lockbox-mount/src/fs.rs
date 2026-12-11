@@ -1051,20 +1051,34 @@ impl OpenFile {
     }
 
     fn decrypt_chunk(&self, index: u64) -> Result<Zeroizing<Vec<u8>>, FsError> {
+        let (encrypted, last) = self.read_raw_chunk(index)?;
+        self.decrypt_raw_chunk(index, last, &encrypted)
+    }
+
+    /// Chunk `index` as stored (still encrypted), and whether it's the last.
+    pub(crate) fn read_raw_chunk(&self, index: u64) -> Result<(Vec<u8>, bool), FsError> {
         if index >= self.chunks {
             return Err(FsError::Damaged("read past the last chunk".into()));
         }
         let start = FILE_HEADER_LEN as u64 + index * ENCRYPTED_CHUNK_SIZE as u64;
         let len = (self.encrypted_len - start).min(ENCRYPTED_CHUNK_SIZE as u64) as usize;
         let mut encrypted = vec![0u8; len];
-        {
-            let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-            file.seek(SeekFrom::Start(start))?;
-            file.read_exact(&mut encrypted)?;
-        }
-        let last = index + 1 == self.chunks;
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut encrypted)?;
+        Ok((encrypted, index + 1 == self.chunks))
+    }
+
+    /// Decrypts what [`OpenFile::read_raw_chunk`] gave. Needs no lock, so
+    /// several threads can decrypt chunks of one file at once.
+    pub(crate) fn decrypt_raw_chunk(
+        &self,
+        index: u64,
+        last: bool,
+        encrypted: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, FsError> {
         self.cipher
-            .decrypt_chunk(index, last, &encrypted)
+            .decrypt_chunk(index, last, encrypted)
             .map_err(|_| FsError::Damaged(format!("chunk {index} failed authentication")))
     }
 }
