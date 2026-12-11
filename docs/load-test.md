@@ -37,9 +37,16 @@ should be moved out of File Lock Pro yet (that's milestone 9).
 The same script CI runs: git and a cargo build inside a vault, compared with
 a plain folder, then lock, verify, extract and compare every byte.
 
-    pwsh tools\load-test.ps1 -Lockbox target\release\lockbox.exe -Work C:\LockboxTest\load -Source C:\src\lockbox
+    pwsh tools\load-test.ps1 -Lockbox target\release\lockbox.exe -Work C:\LockboxTest\load -Source C:\src\lockbox -Drive V:
 
 Pass: it ends with "Load test passed." Keep the timing table it prints.
+
+Then the same at the vault's own folder (no `-Drive`, and a new `-Work`
+folder). In CI this fails at `cargo build` ("externally altered", error
+1006; see STATUS.md, milestone 6). Write down whether it fails the same way
+here; it isn't part of the pass bar yet.
+
+    pwsh tools\load-test.ps1 -Lockbox target\release\lockbox.exe -Work C:\LockboxTest\load-folder -Source C:\src\lockbox
 
 ## 2. Kill tests and the exerciser, on his PC (about 20 minutes)
 
@@ -65,6 +72,9 @@ This is the exact load that crashed the PC.
        target\release\lockbox.exe unlock C:\LockboxTest\OpenBook
 
    Leave that window open (it shows the vault at `C:\LockboxTest\OpenBook`).
+   If a build in step 2 fails at the folder (a path error, or "externally
+   altered"), lock it, open it with `--drive O:` added, use `O:\` in place
+   of the folder below, and write down that the folder failed.
 2. In a second window:
 
        cd C:\LockboxTest\OpenBook
@@ -94,6 +104,8 @@ saved" or "damaged" lines.
 ## 4. Overnight soak (8 hours or more)
 
     pwsh tools\soak.ps1 -Lockbox C:\src\lockbox\target\release\lockbox.exe -Work C:\LockboxTest\soak -OpenBookRepo C:\src\openbook -TestFilter "FullyQualifiedName~Ledger" -Hours 9 -LockEveryMinutes 20
+
+Add `-Drive O:` if section 3 needed a drive letter.
 
 It makes its own test vault with OpenBook inside, then loops: open the
 vault, git checkouts, `dotnet build`, OpenBook's tests (through its own

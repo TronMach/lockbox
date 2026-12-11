@@ -39,7 +39,10 @@ param(
     [string]$TestFilter = 'FullyQualifiedName~Ledger',
     [double]$Hours = 8,
     [int]$LockEveryMinutes = 20,
-    [string]$Password = 'soak test password'
+    [string]$Password = 'soak test password',
+    # Open the vault on this drive letter (e.g. O:) instead of at its
+    # folder. Builds fail at a folder mount for now (docs/STATUS.md).
+    [string]$Drive = ''
 )
 
 $ErrorActionPreference = 'Stop'
@@ -50,6 +53,7 @@ New-Item -ItemType Directory -Force -Path $Work | Out-Null
 $Work = (Resolve-Path $Work).ProviderPath
 Initialize-LockboxConfig (Join-Path $Work 'config')
 $folder = Join-Path $Work 'OpenBookVault'
+$unlockExtra = if ($Drive) { @('--drive', $Drive.TrimEnd('\')) } else { @() }
 $vault = "$folder.lockbox"
 $log = Join-Path $Work 'soak.log'
 $csv = Join-Path $Work 'soak.csv'
@@ -104,9 +108,9 @@ if (-not (Test-Path $vault)) {
     New-Item -ItemType Directory -Force -Path $folder | Out-Null
     Set-Content -Path (Join-Path $folder 'README.txt') -Value 'Lockbox soak test vault. No real files here.'
     Assert-LockboxOk (Invoke-Lockbox -Exe $Lockbox -Arguments @('lock', $folder, '--recovery-key-out', (Join-Path $Work 'recovery.txt')) -InputText "$Password`n$Password`n") 'lock'
-    $open = Start-LockboxUnlock -Exe $Lockbox -Vault $vault -Password $Password
+    $open = Start-LockboxUnlock -Exe $Lockbox -Vault $vault -Password $Password -Extra $unlockExtra
     Write-Log "cloning OpenBook into the vault"
-    git clone --quiet --no-local $OpenBookRepo (Join-Path $folder 'openbook')
+    git clone --quiet --no-local $OpenBookRepo (Join-Path $open.MountPoint 'openbook')
     if ($LASTEXITCODE -ne 0) { throw 'git clone failed' }
     $null = Close-LockboxVault -Exe $Lockbox -Vault $vault -Unlocked $open
 }
@@ -118,9 +122,9 @@ Write-Log "soak until $deadline, locking every $LockEveryMinutes minutes"
 while ((Get-Date) -lt $deadline) {
     $cycle++
     $cycleStart = Get-Date
-    $open = Start-LockboxUnlock -Exe $Lockbox -Vault $vault -Password $Password
+    $open = Start-LockboxUnlock -Exe $Lockbox -Vault $vault -Password $Password -Extra $unlockExtra
     Write-Log "cycle ${cycle}: open at $($open.MountPoint)"
-    $job = Start-Job -ScriptBlock $cycleScript -ArgumentList (Join-Path $folder 'openbook'), $TestFilter
+    $job = Start-Job -ScriptBlock $cycleScript -ArgumentList (Join-Path $open.MountPoint 'openbook'), $TestFilter
 
     # The timer: lock when it fires, even mid-work.
     $lockAt = $cycleStart.AddMinutes($LockEveryMinutes)
