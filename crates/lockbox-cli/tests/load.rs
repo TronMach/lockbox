@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -84,7 +85,7 @@ struct Versions {
     /// Every version written, for the message if a check fails: round,
     /// how it was written, a hash of the bytes, the length, and whether
     /// the write returned success.
-    history: Vec<(u64, &'static str, u64, usize, bool)>,
+    history: Vec<(u64, &'static str, u64, usize, &'static str)>,
 }
 
 fn hash(data: &[u8]) -> u64 {
@@ -142,7 +143,13 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
         model.insert(
             i,
             Versions {
-                history: vec![(0, "made before locking", hash(&data), data.len(), true)],
+                history: vec![(
+                    0,
+                    "made before locking",
+                    hash(&data),
+                    data.len(),
+                    "returned success",
+                )],
                 saved: data,
                 writing: None,
             },
@@ -185,14 +192,9 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
                     .iter()
                     .rev()
                     .take(8)
-                    .map(|(r, how, vh, len, ok)| {
+                    .map(|(r, how, vh, len, outcome)| {
                         format!(
-                            "  round {r}, {how}, {len} bytes, {}{}",
-                            if *ok {
-                                "returned success"
-                            } else {
-                                "failed or cut off"
-                            },
+                            "  round {r}, {how}, {len} bytes, {outcome}{}",
                             if *vh == h {
                                 "  <- what the file holds"
                             } else {
@@ -231,9 +233,14 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
         // Four writers, each rewriting its share of the files in a loop
         // until the mount goes away under it.
         let shared = Arc::new(Mutex::new(model.clone()));
+        // Set just before the kill. Windows can't fail a close, so a close
+        // whose save the kill cut short still returns success; only a write
+        // that returned before this was set is known to be saved.
+        let killing = Arc::new(AtomicBool::new(false));
         let mut writers = Vec::new();
         for w in 0..4usize {
             let shared = shared.clone();
+            let killing = killing.clone();
             let folder = folder.clone();
             let mut s = next() | 1;
             writers.push(std::thread::spawn(move || {
@@ -273,24 +280,31 @@ fn killing_lockbox_under_load_keeps_old_or_new_versions() {
                         let tmp = path.with_extension("saving");
                         fs::write(&tmp, &data).and_then(|_| fs::rename(&tmp, &path))
                     };
+                    let after_kill = killing.load(Ordering::SeqCst);
                     let mut m = shared.lock().unwrap();
                     let v = m.get_mut(&i).unwrap();
+                    let outcome = match (&result, after_kill) {
+                        (Ok(()), false) => "returned success",
+                        (Ok(()), true) => "returned success after the kill",
+                        (Err(_), _) => "failed or cut off",
+                    };
                     v.history
-                        .push((round, how, hash(&data), data.len(), result.is_ok()));
+                        .push((round, how, hash(&data), data.len(), outcome));
                     match result {
-                        Ok(()) => {
+                        Ok(()) if !after_kill => {
                             v.saved = data;
                             v.writing = None;
                         }
                         // The mount went away: this one may or may not
-                        // have been saved.
-                        Err(_) => return,
+                        // have been saved (it stays as `writing`).
+                        _ => return,
                     }
                 }
             }));
         }
 
         std::thread::sleep(Duration::from_millis(200 + next() % 1500));
+        killing.store(true, Ordering::SeqCst);
         child.kill().unwrap();
         child.wait().unwrap();
         last_stderr.clear();
