@@ -1,6 +1,7 @@
 //! `lockbox unlock <vault>`: opens a vault until it's locked again (Ctrl+C
-//! here, or `lockbox lock` from anywhere). It shows up where the folder was
-//! locked from, or on a drive letter with `--drive`. Changes are saved into
+//! here, `lockbox lock` from anywhere, or the tray app). It shows up on a
+//! drive letter, or where the folder was locked from with `--at-folder` or
+//! the vault list's `open=folder` (see `vaults.rs`). Changes are saved into
 //! the vault as programs save them.
 
 use std::io::Write;
@@ -8,21 +9,26 @@ use std::path::Path;
 
 use anyhow::{Result, bail};
 use lockbox_mount::{MountAt, VaultFs};
+use lockbox_vault::config::{self, OpenAt};
 
 use crate::prompt;
 use crate::vault::{self, Vault};
+use crate::vaults;
 
 /// Parses a `--drive` value: a letter, optionally followed by `:` or `:\`.
 pub fn parse_drive(value: &str) -> Result<char, String> {
-    let trimmed = value.trim_end_matches(['\\', '/']).trim_end_matches(':');
-    let mut chars = trimmed.chars();
-    match (chars.next(), chars.next()) {
-        (Some(c), None) if c.is_ascii_alphabetic() => Ok(c.to_ascii_uppercase()),
-        _ => Err(format!("{value:?} isn't a drive letter (for example Z: )")),
-    }
+    config::parse_drive_letter(value)
+        .ok_or_else(|| format!("{value:?} isn't a drive letter (for example Z: )"))
 }
 
-pub fn run(path: &Path, drive: Option<char>) -> Result<()> {
+/// Parses `lockbox vaults open-at`'s choice: `drive`, a letter, or `folder`.
+pub fn parse_open_at(value: &str) -> Result<OpenAt, String> {
+    OpenAt::parse(value).map_err(|_| {
+        format!("{value:?} isn't `drive`, a drive letter (for example V: ) or `folder`")
+    })
+}
+
+pub fn run(path: &Path, drive: Option<char>, at_folder: bool) -> Result<()> {
     if !cfg!(windows) {
         bail!(
             "opening a vault as a drive needs Windows with WinFsp. To decrypt it back into a \
@@ -50,10 +56,10 @@ pub fn run(path: &Path, drive: Option<char>) -> Result<()> {
     drop(password);
     let original = vault.read_info().ok();
     let fs = VaultFs::new(vault, |problem| eprintln!("lockbox: {problem}"))?;
-    let at = match (drive, &original) {
-        (Some(d), _) => MountAt::Drive(Some(d)),
-        (None, Some(folder)) => MountAt::Folder(folder.clone()),
-        (None, None) => {
+    let at = match (vaults::where_to_open(&root, drive, at_folder), &original) {
+        (OpenAt::Drive(d), _) => MountAt::Drive(d),
+        (OpenAt::Folder, Some(folder)) => MountAt::Folder(folder.clone()),
+        (OpenAt::Folder, None) => {
             eprintln!(
                 "lockbox: the vault doesn't say which folder it was locked from; opening it \
                  on a drive letter instead"

@@ -53,7 +53,7 @@ New-Item -ItemType Directory -Force -Path $Work | Out-Null
 $Work = (Resolve-Path $Work).ProviderPath
 Initialize-LockboxConfig (Join-Path $Work 'config')
 $folder = Join-Path $Work 'OpenBookVault'
-$unlockExtra = if ($Drive) { @('--drive', $Drive.TrimEnd('\')) } else { @() }
+$unlockExtra = if ($Drive) { @('--drive', $Drive.TrimEnd('\')) } else { @('--at-folder') }
 $vault = "$folder.lockbox"
 $log = Join-Path $Work 'soak.log'
 $csv = Join-Path $Work 'soak.csv'

@@ -41,7 +41,9 @@ fn winfsp_available() -> bool {
 fn unlock(env: &Env, vault: &str, trace: &Path) -> (std::process::Child, PathBuf) {
     let mut child = env
         .command()
-        .args(["unlock", vault])
+        // At the folder, as before milestone 7 made a drive letter the
+        // default: the round checks below use the folder's paths.
+        .args(["unlock", vault, "--at-folder"])
         .env("LOCKBOX_TRACE", trace)
         .spawn()
         .unwrap();

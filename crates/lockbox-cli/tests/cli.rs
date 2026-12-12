@@ -436,3 +436,65 @@ fn the_recovery_key_must_be_confirmed() {
         }
     }
 }
+
+#[test]
+fn the_vault_list_keeps_itself_and_can_be_edited() {
+    let env = Env::new();
+    let one = env.path("One");
+    let two = env.path("Two");
+    make_tree(&one);
+    fs::create_dir(&two).unwrap();
+    fs::write(two.join("a.txt"), b"a").unwrap();
+    ok(&env.lock(&one, "key1.txt"));
+    ok(&env.lock(&two, "key2.txt"));
+    let v1 = env.path("One.lockbox");
+    let v2 = env.path("Two.lockbox");
+
+    // `lock` listed both, in order, opening on a drive letter.
+    let listed = stdout(&env.run(&["vaults", "list"], ""));
+    let lines: Vec<&str> = listed.lines().collect();
+    assert_eq!(lines.len(), 2, "{listed}");
+    assert!(lines[0].starts_with("One\tlocked\topens at: drive\t"), "{listed}");
+    assert!(lines[1].starts_with("Two\tlocked\t"), "{listed}");
+    // Only vault paths are kept, never the folder they were locked from.
+    let text = fs::read_to_string(env.path("config").join("vaults.txt")).unwrap();
+    assert!(text.contains("One.lockbox"), "{text}");
+    assert!(
+        !text.lines().any(|l| l.trim_end() == format!("path={}", one.display())),
+        "{text}"
+    );
+
+    // Where each opens; naming the original folder finds the vault too.
+    ok(&env.run(&["vaults", "open-at", one.to_str().unwrap(), "folder"], ""));
+    ok(&env.run(&["vaults", "open-at", v2.to_str().unwrap(), "v:"], ""));
+    let listed = stdout(&env.run(&["vaults", "list"], ""));
+    assert!(listed.contains("One\tlocked\topens at: folder"), "{listed}");
+    assert!(listed.contains("Two\tlocked\topens at: drive V"), "{listed}");
+    let msg = failed(&env.run(&["vaults", "open-at", v2.to_str().unwrap(), "moon"], ""));
+    assert!(msg.contains("isn't `drive`"), "{msg}");
+
+    // Taking one off the list leaves the vault alone; adding it back works
+    // once, and a folder that isn't a vault can't be added.
+    ok(&env.run(&["vaults", "remove", v2.to_str().unwrap()], ""));
+    assert!(v2.join("vault.lockbox").is_file());
+    assert!(!stdout(&env.run(&["vaults", "list"], "")).contains("Two"));
+    failed(&env.run(&["vaults", "remove", v2.to_str().unwrap()], ""));
+    ok(&env.run(&["vaults", "add", v2.to_str().unwrap()], ""));
+    let out = env.run(&["vaults", "add", v2.to_str().unwrap()], "");
+    ok(&out);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("already"));
+    let msg = failed(&env.run(&["vaults", "add", env.path("config").to_str().unwrap()], ""));
+    assert!(msg.contains("no Lockbox vault"), "{msg}");
+
+    // Unlocking for good takes it off the list; a vault that's gone shows
+    // as missing.
+    ok(&env.run(
+        &["unlock", "--extract", v1.to_str().unwrap()],
+        &format!("{PASSWORD}\n"),
+    ));
+    let listed = stdout(&env.run(&["vaults", "list"], ""));
+    assert!(!listed.contains("One"), "{listed}");
+    fs::rename(&v2, env.path("Moved.lockbox")).unwrap();
+    let listed = stdout(&env.run(&["vaults", "list"], ""));
+    assert!(listed.contains("Two\tmissing\t"), "{listed}");
+}

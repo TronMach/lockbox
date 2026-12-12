@@ -157,7 +157,7 @@ if ($Drive) {
     $inVault = "$Drive\"
     if (-not $open.MountPoint.StartsWith($Drive)) { throw "the vault opened at $($open.MountPoint), not $Drive" }
 } else {
-    $open = Start-LockboxUnlock -Exe $Lockbox -Vault $vault -Password $password
+    $open = Start-LockboxUnlock -Exe $Lockbox -Vault $vault -Password $password -Extra @('--at-folder')
     $inVault = $folder
     if ($open.MountPoint -ne $folder) { throw "the vault opened at $($open.MountPoint), not $folder" }
 }

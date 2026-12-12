@@ -72,9 +72,11 @@ This is the exact load that crashed the PC.
        $env:LOCKBOX_CONFIG_DIR = "C:\LockboxTest\config"   # optional: keeps test settings apart
        mkdir C:\LockboxTest\OpenBook
        target\release\lockbox.exe lock C:\LockboxTest\OpenBook
-       target\release\lockbox.exe unlock C:\LockboxTest\OpenBook
+       target\release\lockbox.exe unlock C:\LockboxTest\OpenBook --at-folder
 
    Leave that window open (it shows the vault at `C:\LockboxTest\OpenBook`).
+   Since milestone 7 a vault opens on a drive letter unless `--at-folder`
+   (or `lockbox vaults open-at <vault> folder`) asks for its folder.
    If a build in step 2 fails at the folder (a path error, or "externally
    altered"), lock it, open it with `--drive O:` added, use `O:\` in place
    of the folder below, and write down that the folder failed.
@@ -133,7 +135,7 @@ hit his PC. Steps (Windows 11 Pro, Hyper-V enabled):
 2. In the VM: install WinFsp, copy `lockbox.exe` in, make a test vault, and
    start a writer loop inside the open vault, e.g.
 
-       target\release\lockbox.exe unlock C:\T\Busy
+       target\release\lockbox.exe unlock C:\T\Busy --at-folder
        # second window:
        while ($true) { 1..50 | % { [IO.File]::WriteAllBytes("C:\T\Busy\f$_.bin", (New-Object byte[] (Get-Random -Max 8MB))) } }
 
@@ -141,7 +143,7 @@ hit his PC. Steps (Windows 11 Pro, Hyper-V enabled):
    (a hard power-off), then `Start-VM -Name LockboxTest`.
 4. In the VM after it starts: `lockbox lock C:\T\Busy` (removes the stale
    mount point), `lockbox verify C:\T\Busy.lockbox`, `lockbox unlock
-   C:\T\Busy` and read every file.
+   C:\T\Busy --at-folder` and read every file.
 5. Repeat 20 times or more.
 
 Pass: `verify` never reports damage, and every file reads (each is the

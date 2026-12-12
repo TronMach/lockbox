@@ -5,7 +5,6 @@
 //! vaults and new passwords don't measure again every time.
 
 use std::fs;
-use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -18,26 +17,7 @@ const FILE_NAME: &str = "settings.txt";
 /// How long one password check should take on this PC.
 pub const TARGET: Duration = Duration::from_secs(1);
 
-/// The folder for Lockbox's settings: `LOCKBOX_CONFIG_DIR` if set, else
-/// `%APPDATA%\Lockbox` on Windows and `~/.config/lockbox` elsewhere.
-pub fn config_dir() -> Result<PathBuf> {
-    if let Some(dir) = std::env::var_os("LOCKBOX_CONFIG_DIR") {
-        return Ok(PathBuf::from(dir));
-    }
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return Ok(PathBuf::from(appdata).join("Lockbox"));
-        }
-    }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
-        return Ok(PathBuf::from(xdg).join("lockbox"));
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return Ok(PathBuf::from(home).join(".config").join("lockbox"));
-    }
-    bail!("can't find a folder for Lockbox's settings; set LOCKBOX_CONFIG_DIR")
-}
+pub use lockbox_vault::config::config_dir;
 
 /// Parses the settings file's `key=value` lines.
 pub fn parse(text: &str) -> Result<KdfParams> {
