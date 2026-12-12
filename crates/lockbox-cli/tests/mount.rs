@@ -1,5 +1,5 @@
-//! `lockbox unlock <vault>` opening the vault where its folder was (or on a
-//! drive letter) for editing, and `lockbox lock` closing it, end to end
+//! `lockbox unlock <vault>` opening the vault on a drive letter (or where
+//! its folder was) for editing, and `lockbox lock` closing it, end to end
 //! through the binary (Windows with WinFsp only).
 //!
 //! Skipped without WinFsp unless `LOCKBOX_REQUIRE_WINFSP` is set (CI sets it).
@@ -81,7 +81,7 @@ fn wait_until_gone(path: &Path) {
 }
 
 #[test]
-fn unlock_opens_the_folder_for_editing_and_lock_closes_it() {
+fn unlock_opens_on_a_drive_letter_or_at_the_folder_and_lock_closes_it() {
     if !winfsp_available() {
         return;
     }
@@ -95,8 +95,29 @@ fn unlock_opens_the_folder_for_editing_and_lock_closes_it() {
     let v = vault.to_str().unwrap().to_string();
     let f = folder.to_str().unwrap().to_string();
 
-    // It opens where the folder was, showing exactly what was locked.
+    // `lockbox lock` put it on the list; by default it opens on a drive
+    // letter, showing exactly what was locked, and the folder stays away.
+    let listed = stdout(&env.run(&["vaults", "list"], ""));
+    assert!(
+        listed.contains("Private\tlocked\topens at: drive"),
+        "{listed}"
+    );
     let (mut child, shown) = unlock(&env, &v, &[]);
+    let shown_text = shown.to_str().unwrap().to_string();
+    assert!(
+        shown_text.len() == 3 && shown_text.ends_with(":\\"),
+        "opened at {shown_text}, not a drive letter"
+    );
+    assert_eq!(snapshot(&shown), expected);
+    assert!(!folder.exists());
+    let listed = stdout(&env.run(&["vaults", "list"], ""));
+    assert!(listed.contains("Private\topen\t"), "{listed}");
+    ok(&env.run(&["lock", &v], ""));
+    assert!(wait_for_exit(&mut child).success());
+    wait_until_gone(&shown);
+
+    // --at-folder opens it where the folder was.
+    let (mut child, shown) = unlock(&env, &v, &["--at-folder"]);
     assert_eq!(shown, folder);
     assert_eq!(snapshot(&folder), expected);
 
@@ -120,6 +141,8 @@ fn unlock_opens_the_folder_for_editing_and_lock_closes_it() {
     // into another vault.
     let msg = failed(&env.run(&["unlock", &v], &format!("{PASSWORD}\n")));
     assert!(msg.contains("already open"), "{msg}");
+    let msg = failed(&env.run(&["unlock", &v, "--at-folder", "--drive", "Q"], ""));
+    assert!(msg.contains("cannot be used with"), "{msg}");
     let msg = failed(&env.run(&["unlock", "--extract", &v], &format!("{PASSWORD}\n")));
     assert!(msg.contains("open as a drive"), "{msg}");
     let other = env.path("Other.lockbox");
@@ -149,10 +172,29 @@ fn unlock_opens_the_folder_for_editing_and_lock_closes_it() {
     assert_eq!(snapshot(&drive), edited);
     ok(&env.run(&["lock", &v], ""));
     assert!(wait_for_exit(&mut child).success());
+    wait_until_gone(&drive);
 
-    // Extracting gives back the edited folder.
+    // The list's setting: open where the folder was, without a flag.
+    ok(&env.run(&["vaults", "open-at", &v, "folder"], ""));
+    let listed = stdout(&env.run(&["vaults", "list"], ""));
+    assert!(listed.contains("opens at: folder"), "{listed}");
+    let (mut child, shown) = unlock(&env, &v, &[]);
+    assert_eq!(shown, folder);
+    assert_eq!(snapshot(&folder), edited);
+    ok(&env.run(&["lock", &f], ""));
+    assert!(wait_for_exit(&mut child).success());
+    wait_until_gone(&folder);
+    // A flag still wins over the list.
+    let (mut child, drive) = unlock(&env, &v, &["--drive", &format!("{letter}:")]);
+    assert_eq!(drive, PathBuf::from(format!("{letter}:\\")));
+    ok(&env.run(&["lock", &v], ""));
+    assert!(wait_for_exit(&mut child).success());
+
+    // Extracting gives back the edited folder and takes it off the list.
     ok(&env.run(&["unlock", "--extract", &v], &format!("{PASSWORD}\n")));
     assert_eq!(snapshot(&folder), edited);
+    let listed = stdout(&env.run(&["vaults", "list"], ""));
+    assert!(!listed.contains("Private"), "{listed}");
 }
 
 #[test]
@@ -168,7 +210,7 @@ fn a_killed_mount_keeps_the_old_or_new_version() {
     // What `make_tree` put there.
     let old = noise(150_001, 2);
 
-    let (mut child, shown) = unlock(&env, &v, &[]);
+    let (mut child, shown) = unlock(&env, &v, &["--at-folder"]);
     assert_eq!(shown, folder);
     let target = folder.join("sub").join("deeper").join("odd.bin");
     assert_eq!(fs::read(&target).unwrap(), old);
@@ -182,7 +224,7 @@ fn a_killed_mount_keeps_the_old_or_new_version() {
 
     // The vault checks out, and opens again where it was.
     ok(&env.run(&["verify", &v], &format!("{PASSWORD}\n")));
-    let (mut child, shown) = unlock(&env, &v, &[]);
+    let (mut child, shown) = unlock(&env, &v, &["--at-folder"]);
     assert_eq!(shown, folder);
     let now = fs::read(&target).unwrap();
     assert!(now == old || now == new[..250_000], "a mix of versions");
@@ -191,7 +233,7 @@ fn a_killed_mount_keeps_the_old_or_new_version() {
     wait_until_gone(&folder);
 
     // Killed again: extract still works on the folder's path.
-    let (mut child, _) = unlock(&env, &v, &[]);
+    let (mut child, _) = unlock(&env, &v, &["--at-folder"]);
     child.kill().unwrap();
     child.wait().unwrap();
     ok(&env.run(&["unlock", "--extract", &v], &format!("{PASSWORD}\n")));

@@ -273,6 +273,7 @@ fn lock_files(vault: &mut Vault, journal: Journal, source: &Path) -> Result<()> 
         folders,
         root.display()
     );
+    crate::vaults::remember(&root);
     Ok(())
 }
 

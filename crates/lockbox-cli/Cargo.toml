@@ -24,6 +24,8 @@ sha2 = { version = "0.11", default-features = false }
 zeroize = "1.9"
 
 [dev-dependencies]
+# The tray's end-to-end tests drive this package's `lockbox` binary.
+lockbox-tray = { path = "../lockbox-tray" }
 tempfile = "3"
 
 [lints]

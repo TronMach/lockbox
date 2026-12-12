@@ -62,9 +62,9 @@ $rows = [System.Collections.Generic.List[object]]::new()
 $ways = @(
     @{ Name = 'drive'; Trial = $null; Extra = @('--drive', 'M:') },
     @{ Name = 'drive, Mount Manager'; Trial = '1'; Extra = @('--drive', 'M:') },
-    @{ Name = 'folder'; Trial = $null; Extra = @() },
-    @{ Name = 'folder, Mount Manager'; Trial = '1'; Extra = @() },
-    @{ Name = 'folder made first, Mount Manager'; Trial = 'mkdir'; Extra = @() }
+    @{ Name = 'folder'; Trial = $null; Extra = @('--at-folder') },
+    @{ Name = 'folder, Mount Manager'; Trial = '1'; Extra = @('--at-folder') },
+    @{ Name = 'folder made first, Mount Manager'; Trial = 'mkdir'; Extra = @('--at-folder') }
 )
 foreach ($way in $ways) {
     Write-Host "== $($way.Name)"

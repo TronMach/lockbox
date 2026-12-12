@@ -48,6 +48,7 @@ pub fn run(path: &Path, to: Option<&Path>) -> Result<()> {
                     && (files.is_empty() || files.iter().any(|f| f.ends_with(vault::JOURNAL_FILE)))
                 {
                     vault::remove_leftover(&candidate, &files)?;
+                    crate::vaults::forget(&candidate);
                     println!(
                         "That vault was already unlocked; removed what was left of it at {}.",
                         candidate.display()
@@ -125,6 +126,7 @@ pub fn run(path: &Path, to: Option<&Path>) -> Result<()> {
          unlocked folder. Fix the problem and run the same command again to finish",
     )?;
     remove_vault(&vault.root, journal)?;
+    crate::vaults::forget(&root);
     match counts {
         Some(c) => println!(
             "Unlocked {} files and {} folders into {} and removed the vault.",
