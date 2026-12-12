@@ -1,0 +1,19 @@
+[package]
+name = "lockbox-cli"
+description = "Command-line tool for Lockbox vaults."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "lockbox"
+path = "src/main.rs"
+
+[dependencies]
+lockbox-core = { path = "../lockbox-core" }
+
+[lints]
+workspace = true

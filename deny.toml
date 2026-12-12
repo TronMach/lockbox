@@ -1,0 +1,41 @@
+# cargo-deny settings: https://embarkstudios.github.io/cargo-deny/
+# CI runs `cargo deny check advisories licenses bans sources`.
+
+[graph]
+all-features = true
+
+[advisories]
+# Every RustSec advisory, unmaintained or yanked crate fails the check
+# unless it's listed here with a reason.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Lockbox is GPL-3.0-or-later, so dependencies need GPL-3.0-compatible
+# licences. GPL-3.0 is listed for the `winfsp` crate (milestone 4).
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "CC0-1.0",
+    "Unlicense",
+    "GPL-3.0-only",
+    "GPL-3.0-or-later",
+]
+confidence-threshold = 0.9
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
