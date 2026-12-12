@@ -35,7 +35,7 @@ Tests (`cargo test -p lockbox-core`, a few seconds):
 `crates/lockbox-cli` builds the `lockbox` binary. Commands:
 
 - `lockbox lock <folder> [--vault V] [--use-recovery-key | --recovery-key-out FILE]`: makes a vault (default `<folder>.lockbox` beside the folder), moves every file in, removes the plain folder. Run again after an interruption to finish.
-- `lockbox unlock --extract <vault> [--to F]`: decrypts back to the original path (kept encrypted in the vault's `info` file) or `--to`, then deletes the vault. Run again to finish; on a vault with an unfinished lock it rolls the lock back. `unlock` without `--extract` explains that mounting comes later.
+- `lockbox unlock --extract <vault> [--to F]`: decrypts back to the original path (kept encrypted in the vault's `info` file) or `--to`, then deletes the vault. Run again to finish; on a vault with an unfinished lock it rolls the lock back. `unlock` without `--extract` explained that mounting comes later (milestone 4 replaced this).
 - `lockbox passwd <vault>`, `lockbox recover <vault> [--new-recovery-key [--recovery-key-out FILE]]`, `lockbox verify <vault>` (exit 1 if anything is damaged).
 - `<vault>` may be the vault folder or the original folder path (its `.lockbox` sibling is found).
 
@@ -62,6 +62,35 @@ Tests (`cargo test -p lockbox-cli`, about a minute, most of it the kill tests):
 - **Crash points** (`fsutil::crash_point`, `LOCKBOX_TEST_CRASH_AT=n`) exist only in debug builds.
 - New dependencies: `anyhow`, `clap` (derive), `rpassword`, `getrandom`, `sha2`, `zeroize`; `tempfile` for tests. All MIT/Apache-2.0 and Rust 1.85 or older.
 
+### Milestone 4: read-only drive (2026-12-11)
+
+New crate `crates/lockbox-vault`: `vault.rs` and `fsutil.rs` moved out of the CLI unchanged (`git mv`), so the CLI and the mount share one layout implementation. The CLI imports them with `use lockbox_vault::{fsutil, vault};`.
+
+`crates/lockbox-mount`:
+
+- `fs.rs` (portable, no Windows code): `ReadOnlyFs::new(vault, report)` refuses a vault with a journal ("unfinished lock or unlock"). `lookup(path)` splits on `\` and `/`, tries an exact name, then a case-insensitive one (`to_uppercase`), and tells "not found" (last part) from "path not found" (a folder on the way). `list(node)` decrypts a folder once and caches it; entries whose names don't decrypt, fail `check_plain_name`, have an impossible encrypted length or a damaged folder ID are left out and reported once through the `report` callback. `open(node) -> OpenFile` checks the length and file header; `OpenFile::read_at(offset, buf)` decrypts only the chunks a read touches (the last decrypted chunk is cached) and returns `FsError::Damaged`, never data, when a chunk fails.
+- `win.rs` (Windows, `unsafe` allowed with `// SAFETY:` comments): loads `winfsp-x64.dll` from WinFsp's install folder (`HKLM\SOFTWARE\WOW6432Node\WinFsp`, `InstallDir`) before `winfsp_init`, so no DLL has to sit beside `lockbox.exe`; a missing WinFsp gives an error pointing to https://winfsp.dev/rel/. Security descriptor `O:<user>G:<user>D:P(A;;FA;;;SY)(A;;FA;;;<user>)`: only him and SYSTEM. Picks a free drive letter from Z down to D. A named event `Local\LockboxMount-<vault id in hex>` marks a vault as open: creating it twice fails ("already open"), setting it asks the mount to close, Ctrl+C sets it too.
+- `winfsp_host.rs` (Windows): the `winfsp` crate's `FileSystemContext` over `ReadOnlyFs`. Volume is read-only, case-insensitive and case-preserving, label "Lockbox", serial from the vault ID. Every file and folder has `READONLY` and `NOT_CONTENT_INDEXED`, so Windows Search skips it. Writes, creates, renames and deletes are refused by WinFsp's read-only volume flag.
+- `lib.rs`: `is_mounted(root)`, `request_close(root)` (sets the event and waits up to 30 s for the mount to go; the error mentions files in use), `mount_and_wait(fs, drive, on_mounted)`. On other systems these exist but say mounting needs Windows.
+- `build.rs` in `lockbox-mount` and `lockbox-cli` delay-loads `winfsp-x64.dll` (x86/a64 too), as the `winfsp` crate requires of each final binary. `lockbox-tray` will need the same `build.rs` once it mounts (milestone 7).
+
+CLI changes:
+
+- `lockbox unlock <vault> [--drive X]` asks for the password, opens the vault as a drive (the first free letter from Z, or `--drive`), prints the drive (`Z:\`) on stdout, and waits. Ctrl+C or `lockbox lock` closes it. It refuses a vault with a journal or one that's already open. On other systems it says to use `--extract`.
+- `lockbox lock <vault or folder>` on an open vault closes the drive ("Locked: closed the open vault ..."); on a vault that isn't open it says it's already locked.
+- `lockbox unlock --extract` refuses while the vault is open as a drive.
+
+Tests:
+
+- `crates/lockbox-mount/tests/readonly.rs` (10, any system, about 10 s): every file reads back byte for byte (empty, one chunk, chunk plus one, three chunks plus a bit, non-ASCII and long names, nested and empty folders), listings, case-insensitive lookups, reads at and past the end, random ranges (`proptest`), a damaged chunk fails only the reads that touch it, a file cut at a chunk boundary fails at the end, damaged entries left out and reported once, a journal refused, nothing plain on disk.
+- `crates/lockbox-mount/tests/winfsp.rs` (Windows): through a real drive, the listing, contents, case-insensitive open, attributes, refused writes (vault bytes unchanged), a damaged chunk giving a read error, the drive gone after unmounting; and another thread closing the mount through the event.
+- `crates/lockbox-cli/tests/mount.rs` (Windows): `lockbox unlock` as a child process, browse the drive, second unlock and extract refused, `lockbox lock` closes it, `--drive`, then extract restores the folder.
+- The Windows tests skip when WinFsp isn't installed, unless `LOCKBOX_REQUIRE_WINFSP` is set; CI installs WinFsp with `choco install winfsp` and sets it. Locally they were only type-checked (`RUSTC_BOOTSTRAP=1 cargo clippy --target x86_64-pc-windows-msvc --workspace --features winfsp/docsrs --all-targets` from Linux), so CI on this PR is their first real run.
+
+Dependencies: `winfsp` 0.13.2 and `winfsp-sys` (GPL-3.0; `deny.toml` allows their old SPDX id `GPL-3.0` for these two crates only), `windows-sys` 0.61. `winfsp-sys` runs bindgen at build time, so Windows builds need libclang (`LIBCLANG_PATH`, set in CI to the runner's LLVM).
+
+Known limits: the volume reports 0 bytes total and free. Mounting is on a drive letter only. Nothing removes a stale drive after a crash yet (WinFsp removes a drive letter when the process ends; folder mount points are milestone 5). `lockbox lock` waits up to 30 s if a program holds a file open on the drive, then gives up with a message.
+
 ## Decisions
 
 - Licence: GPL-3.0-or-later, so the `winfsp` crate (GPL-3.0) can be used in milestone 4. The plan's open choice of MIT through `winfsp_wrs` is closed unless JohnMark reopens it.
@@ -85,17 +114,17 @@ The layouts are documented at the top of `header.rs`, `file.rs` and `names.rs`. 
 - **Keys from the vault key** (HKDF-SHA256, separate labels): header HMAC key, name key (64 bytes, AES-SIV-256), folder-path key, and one key per file from its random 128-bit file ID.
 - **Files.** 22-byte header (`LBXF`, version, file ID), then 64 KiB chunks: random 24-byte nonce, ciphertext, 16-byte tag. Associated data: file header, chunk number, "last chunk" byte. Every file ends with a chunk marked last (an empty file is one empty last chunk), so a file cut at a chunk boundary, or a writer that crashed before `finish()`, is refused. `DecryptReader` returns a chunk only after it authenticates and stays failed after any error; only reading to the end proves the whole file is intact (milestone 3's lock check must do that).
 - **Names.** AES-SIV with the folder's `DirId` as associated data, written as lower-case base32 (RFC 4648 alphabet, no padding, one canonical form). Lower case because Windows names ignore case. `DirId::ROOT` is all zeros; other folders get random IDs. A folder's entries live under `dir_storage_name(dir_id)`: 32 base32 characters of an HMAC of the ID, so the disk shows no nesting. Encrypted names longer than 220 characters are stored as `shortened_name` (base32 SHA-256 plus `.lbs`), with the full encrypted name kept beside it by the caller.
-- **Not in this crate:** locking key memory with `VirtualLock` (Windows; milestone 4 or 7). Keys are wiped on drop with `zeroize`.
+- **Not in this crate:** locking key memory with `VirtualLock` (Windows; not done in milestone 4, left for milestone 7). Keys are wiped on drop with `zeroize`.
 
-## Next: milestone 4, read-only WinFsp mount (`lockbox-mount`)
+## Next: milestone 5, read-write drive with atomic saves
 
-Start in `crates/lockbox-mount`. Read plan.md section 3 (crates and Windows APIs), the milestone 4 line in section 5, and "Startup cleanup" in section 2. Use `lockbox-core`'s API (milestone 2 above) and the vault layout (milestone 3 above); read `crates/lockbox-cli/src/vault.rs` rather than re-deriving it.
+Start in `crates/lockbox-mount`. Read plan.md section 2 "Crash safety" and the milestone 5 line in section 5; milestone 4 above says where everything is. Milestone 6's heavy-load gate (plan.md section 6) runs on what this milestone builds, so favour correctness over speed.
 
-- First step: the mount needs the same layout code as the CLI. Move `vault.rs` (and `fsutil.rs`'s helpers it uses) out of the binary into a shared library, either a new crate (for example `crates/lockbox-vault`) or by giving `lockbox-cli` a `lib.rs`, so both use one implementation. Keep the CLI tests passing unchanged.
-- Mount a vault on a drive letter, read-only: directory listing via `Vault::list` (skip damaged entries, log them), file size from `file::plain_len` of the vault file's length, reads through `FileCipher::decrypt_chunk` for the chunks a read touches (random access, no full-file decrypt). A failed chunk is a read error, never data.
-- Mark the mount as not indexed. Refuse to mount a vault with an unfinished journal (tell him to finish the lock or unlock first).
-- Add a `lockbox unlock <vault>` path (without `--extract`) that mounts, replacing the current "not available yet" message, and `lockbox lock` of a mounted vault should unmount.
-- WinFsp needs the driver installed on the CI runner (`choco install winfsp` or the MSI) for mount tests; keep pure layout tests runnable without it.
-- `lockbox-mount` will need `unsafe` for Windows APIs: allow it in that crate only, with `// SAFETY:` comments (see Decisions).
+- Add create, write, truncate, rename, delete and new folders to `winfsp_host.rs` and drop `read_only_volume` and the `READONLY` attribute (keep `NOT_CONTENT_INDEXED`). Keep the portable logic in `fs.rs` (or a sibling) so it can be tested without WinFsp, as `readonly.rs` does.
+- Atomic saves: an open file writes to a new encrypted `.tmp` copy in the same storage folder, which replaces the old one when the program closes it (cleanup/close), with `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)` (`windows-sys` is already a dependency). Files over about 64 MiB can wait for in-place chunk writes (plan.md). A crash must leave the old or the new version, never a torn one; `*.tmp` is already ignored by readers.
+- Use `lockbox-vault`'s existing entry code for new names (shortened `.lbs` names, `.dir` entries, storage folders), not new layout code.
+- `ReadOnlyFs` caches folder listings forever; writes must update or drop the cached listing for the folders they touch.
+- Then mount on the original folder path (from the vault's `info` file) instead of a drive letter, and add startup cleanup of stale mount points (plan.md "Startup cleanup").
+- Extend the Windows tests (`winfsp.rs`, `cli/tests/mount.rs`) and add a random-operation test comparing the drive with a plain folder; kill the mount mid-write and check `lockbox verify` finds the old or new version of each file.
 
-Milestone 5 (read-write mount with atomic saves) follows.
+Milestone 6 (heavy-load gate) follows.

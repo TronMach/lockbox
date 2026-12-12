@@ -5,6 +5,7 @@ members = [
     "crates/lockbox-cli",
     "crates/lockbox-mount",
     "crates/lockbox-tray",
+    "crates/lockbox-vault",
 ]
 # Fuzz targets build with nightly in their own workspace.
 exclude = ["crates/lockbox-core/fuzz"]

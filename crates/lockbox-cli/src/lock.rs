@@ -106,6 +106,16 @@ fn split_rel(rel: &str) -> (&str, &str) {
 
 pub fn run(folder: &Path, vault_path: Option<&Path>, recovery: &RecoveryChoice) -> Result<()> {
     let source = fsutil::absolute(folder)?;
+    if vault_path.is_none() && vault::read_header(&source).is_ok() {
+        // He named the vault itself: close it if it's open.
+        if close_if_open(&source)? {
+            return Ok(());
+        }
+        bail!(
+            "{} is a Lockbox vault and it isn't open, so it's already locked",
+            source.display()
+        );
+    }
     let root = match vault_path {
         Some(v) => fsutil::absolute(v)?,
         None => vault::default_vault_for(&source)?,
@@ -116,6 +126,9 @@ pub fn run(folder: &Path, vault_path: Option<&Path>, recovery: &RecoveryChoice) 
 
     if root.join(vault::HEADER_FILE).is_file() {
         if !root.join(vault::JOURNAL_FILE).is_file() {
+            if close_if_open(&root)? {
+                return Ok(());
+            }
             bail!(
                 "{} is already locked into the vault {}",
                 source.display(),
@@ -135,6 +148,15 @@ pub fn run(folder: &Path, vault_path: Option<&Path>, recovery: &RecoveryChoice) 
         }
     }
     create(&source, &root, recovery)
+}
+
+/// Closes the vault at `root` if it's open as a drive. Returns whether it was.
+fn close_if_open(root: &Path) -> Result<bool> {
+    if lockbox_mount::request_close(root)? {
+        eprintln!("Locked: closed the open vault {}.", root.display());
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn create(source: &Path, root: &Path, recovery: &RecoveryChoice) -> Result<()> {

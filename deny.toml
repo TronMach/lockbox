@@ -12,7 +12,7 @@ ignore = []
 
 [licenses]
 # Lockbox is GPL-3.0-or-later, so dependencies need GPL-3.0-compatible
-# licences. GPL-3.0 is listed for the `winfsp` crate (milestone 4).
+# licences. GPL-3.0 is listed for the WinFsp bindings.
 allow = [
     "MIT",
     "Apache-2.0",
@@ -29,6 +29,16 @@ allow = [
 ]
 confidence-threshold = 0.9
 unused-allowed-license = "allow"
+
+# The WinFsp bindings give their licence as the old SPDX id "GPL-3.0",
+# which means GPL-3.0-only; allow that id for these two crates only.
+[[licenses.exceptions]]
+crate = "winfsp"
+allow = ["GPL-3.0"]
+
+[[licenses.exceptions]]
+crate = "winfsp-sys"
+allow = ["GPL-3.0"]
 
 [bans]
 multiple-versions = "warn"

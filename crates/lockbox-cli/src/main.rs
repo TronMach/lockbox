@@ -2,8 +2,9 @@
 //!
 //! - `lockbox lock <folder>` encrypts a folder into a vault (by default
 //!   `<folder>.lockbox` beside it) and removes the plain folder.
-//! - `lockbox unlock --extract <vault>` decrypts it back and removes the
-//!   vault.
+//! - `lockbox unlock <vault>` opens it as a read-only drive until
+//!   `lockbox lock` (or Ctrl+C) closes it; `lockbox unlock --extract <vault>`
+//!   decrypts it back into a folder and removes the vault.
 //! - `lockbox passwd`, `lockbox recover` and `lockbox verify` change the
 //!   password, reset it with the recovery key, and check every chunk.
 //!
@@ -11,19 +12,20 @@
 //! `journal.rs`.
 
 mod extract;
-mod fsutil;
 mod journal;
 mod keys;
 mod lock;
+mod open;
 mod prompt;
 mod settings;
-mod vault;
 mod verify;
+
+use lockbox_vault::{fsutil, vault};
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
@@ -41,11 +43,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Encrypt a folder into a vault and remove the plain folder.
+    /// Encrypt a folder into a vault and remove the plain folder, or close
+    /// a vault that's open as a drive.
     ///
     /// Running it again after an interruption finishes the lock.
     Lock {
-        /// The folder to lock.
+        /// The folder to lock (or the vault, to close it if it's open).
         folder: PathBuf,
         /// Where to put the vault (default: `<folder>.lockbox` beside it).
         #[arg(long, value_name = "VAULT")]
@@ -59,14 +62,20 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         recovery_key_out: Option<PathBuf>,
     },
-    /// Unlock a vault.
+    /// Open a vault as a read-only drive (needs WinFsp), or with --extract,
+    /// decrypt it back into a normal folder.
+    ///
+    /// Without --extract, the vault stays open until `lockbox lock` on it,
+    /// or Ctrl+C here.
     Unlock {
         /// The vault, or the folder it was locked from.
         vault: PathBuf,
         /// Decrypt the files back into a normal folder and remove the vault.
-        /// (Opening a vault without extracting it comes in a later version.)
         #[arg(long)]
         extract: bool,
+        /// The drive letter to open the vault on (default: the highest free one).
+        #[arg(long, value_name = "LETTER", value_parser = open::parse_drive, conflicts_with = "extract")]
+        drive: Option<char>,
         /// Where to put the files (default: the folder it was locked from).
         #[arg(long, value_name = "FOLDER", requires = "extract")]
         to: Option<PathBuf>,
@@ -108,15 +117,17 @@ fn run(cli: Cli) -> Result<bool> {
             };
             lock::run(&folder, vault.as_deref(), &choice)?;
         }
-        Command::Unlock { vault, extract, to } => {
-            if !extract {
-                bail!(
-                    "opening a vault in place isn't available yet. To decrypt it back into a \
-                     normal folder and remove the vault, run `lockbox unlock --extract {}`",
-                    vault.display()
-                );
+        Command::Unlock {
+            vault,
+            extract,
+            drive,
+            to,
+        } => {
+            if extract {
+                extract::run(&vault, to.as_deref())?;
+            } else {
+                open::run(&vault, drive)?;
             }
-            extract::run(&vault, to.as_deref())?;
         }
         Command::Passwd { vault } => keys::passwd(&vault)?,
         Command::Recover {

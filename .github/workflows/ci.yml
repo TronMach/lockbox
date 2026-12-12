@@ -16,11 +16,18 @@ jobs:
   test:
     name: Build and test (Windows)
     runs-on: windows-latest
+    env:
+      # winfsp-sys makes its bindings with bindgen, which needs libclang;
+      # the runner ships LLVM here.
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt
+      # The drive tests mount a vault, so the runner needs the WinFsp driver.
+      - name: Install WinFsp
+        run: choco install winfsp -y --no-progress
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all --check
@@ -29,6 +36,9 @@ jobs:
       - name: Build
         run: cargo build --workspace --locked
       - name: Test
+        env:
+          # Fail, rather than skip, the drive tests if WinFsp isn't there.
+          LOCKBOX_REQUIRE_WINFSP: "1"
         run: cargo test --workspace --locked
 
   deny:
