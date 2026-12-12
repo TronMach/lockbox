@@ -299,4 +299,6 @@ Tests: `shell.rs` unit tests (the commands quote paths; compared without case); 
 
 **Then milestone 9** (plan.md section 5): move his real files from File Lock Pro (already unlocked) into Lockbox, one folder at a time, keeping a backup until each one is verified (`lockbox verify`, then opening the files).
 
+Noticed while testing milestone 8 (not fixed yet): two vaults opening at the same moment on "the highest free drive letter" can both pick the same letter, and the second hides the first (CI's tray tests met it and now take turns, as the mount tests already did). The tray's Unlock all opens vaults at the same time, so with two or more vaults it could happen there. A fix for later: the tray opens them one after another, or the mount picks its letter and claims it in one step.
+
 Open question from 2026-12-12, still his: a save that fails leaves a readable 0-byte file in its place rather than an error to the program. Milestones 7 and 8 didn't touch saving.

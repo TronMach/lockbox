@@ -26,6 +26,14 @@ use zeroize::Zeroizing;
 
 const WAIT: Duration = Duration::from_secs(60);
 
+/// Held by the tests that open vaults: each opens on the highest free
+/// drive letter, so two at once could both pick the same one.
+static MOUNTS: Mutex<()> = Mutex::new(());
+
+fn one_mount_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    MOUNTS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn the_password_window_gives_back_what_was_typed() {
     let ask = dialog::Ask {
@@ -142,6 +150,7 @@ fn the_tray_unlocks_a_vault_and_every_trigger_locks_it() {
     if !winfsp_available() {
         return;
     }
+    let _mounts = one_mount_at_a_time();
     let env = Env::new();
     let folder = env.path("Taxes");
     fs::create_dir(&folder).unwrap();
@@ -371,6 +380,7 @@ fn unlock_with_lockbox_asks_the_running_tray() {
     if !winfsp_available() {
         return;
     }
+    let _mounts = one_mount_at_a_time();
     let env = Env::new();
     let folder = env.path("Letters");
     fs::create_dir(&folder).unwrap();

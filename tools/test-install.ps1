@@ -73,7 +73,8 @@ public static extern System.IntPtr FindWindowW(string cls, string title);
 function Wait-Window([string]$Title, [int]$Seconds = 60) {
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
-        if ([LockboxTest.Win]::FindWindowW($null, $Title) -ne [IntPtr]::Zero) { return $true }
+        # [NullString]::Value: a plain $null would reach Windows as "" (no class named "").
+        if ([LockboxTest.Win]::FindWindowW([NullString]::Value, $Title) -ne [IntPtr]::Zero) { return $true }
         Start-Sleep -Milliseconds 250
     }
     $false
