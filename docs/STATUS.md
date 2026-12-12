@@ -233,20 +233,43 @@ Known limits, as found by this milestone:
 - A kill or crash during a save loses that save (the old version stays) even though the program's close returned success; see "Kill loop".
 - Full paths and folder mounts, above.
 
-## Next: milestone 7, tray app and auto-lock
+### Milestone 7: tray app, auto-lock, drive letter by default (2026-12-12)
 
-**First, the heavy-load steps on JohnMark's PC** ([load-test.md](load-test.md)). They need his PC after its restart (GiliSoft's driver removed and its 3 leftovers deleted), and must pass before real files go in (milestone 9). In order:
+Built on milestone 6 with the long-path fix (`14c603e`, PR #6's branch).
 
-1. Section 0: restart done, WinFsp 2.1, Rust and LLVM, Lockbox built on this branch, a test folder not excluded from antivirus.
-2. Section 1: `tools\load-test.ps1 -Drive V:` (passes in CI), then the same without `-Drive` (at the folder; expected to fail at `cargo build` as above).
-3. Section 2: the kill loop (50 rounds) and the exerciser (20000 random steps).
-4. Section 3: OpenBook's `dotnet build` and `tools\run-tests.ps1 -Filter ...` inside a vault, opened with `--drive` (.NET resolves full paths, so the folder mount may fail like cargo).
-5. Section 4: `tools\soak.ps1` overnight.
-6. Sections 5 and 6: optional hard reset in a Hyper-V machine; watch the Event Log and the minidump folder throughout.
+**Drive letter by default** (JohnMark's choice, 2026-12-11; comparison in the shared notes, `milestone-7-mount-choice.md`): `lockbox unlock <vault>` now opens on a free drive letter. `--at-folder` opens where the folder was, as before, and `--drive X:` picks the letter. A vault can keep its own choice in the vault list (below): `lockbox vaults open-at <vault> folder` (or `drive`, or `X:`). A flag on the command line wins over the list. The folder mount stays an option, not the default, because full paths still fail there (git clone fails at the folder in CI's load test; see "Full paths"). The load test, the kill loop, the soak and the Mount Manager trial pass `--at-folder` where they meant the folder.
 
-Report any failure with the script's output and, for the mount, a trace (`$env:LOCKBOX_TRACE = "C:\LockboxTest\trace.txt"` before `lockbox unlock`).
+**The vault list** (`lockbox-vault/src/config.rs`, `vaults.txt` in the settings folder): every vault `lockbox lock` makes is added, `unlock --extract` removes it, and the tray shows it. `lockbox vaults list | add | remove | open-at`. The format is `[vault]` blocks of `key=value` lines; unknown keys are ignored so a later version can add some. A vault that's moved shows as "missing" (`not found` in the tray) until it's removed or put back. Writes go through `write_settings_file` (temporary file, flush, replace), with no crash points, so the kill tests' counts didn't move.
 
-**Then milestone 7** (plan.md section 4 "First version" and the milestone 7 line in section 5): the tray app (`crates/lockbox-tray`, a stub so far): password window, vault list, hotkey, lock on screen lock, sleep and idle. Decisions it needs from JohnMark first:
+**The tray app** (`lockbox-tray.exe`, `crates/lockbox-tray`):
 
-- Mount Manager (full paths work; needs administrator rights or the machine setting above) or not.
-- Drive letter or folder by default, given the folder-mount build failure, until that's fixed.
+- A shield in the notification area. Its menu lists each vault with its state (locked, opening, open at `V:\`, locking, not found); each vault's submenu has Unlock (asks for the password), Show files, Lock, where it opens (a drive letter or its folder, with a note that builds can fail at the folder) and Remove from this list. Then Unlock all (one password tried on every locked vault), Lock all, Add a vault, Lock automatically, and Exit, which reads "Lock all and exit" while anything is open and waits for every vault to close.
+- **Password window:** a small window of its own (no dialog resource): prompt, a hidden box, a red line for the last problem ("That password didn't open it. Try again."), OK and Cancel; Enter and Esc work. The text is wiped from the box and from the read buffer once taken. A wrong password asks again for a single unlock; for Unlock all it's a notice, since the vaults may have different passwords.
+- **Each open vault runs in its own `lockbox unlock` process**, started hidden, with the password on its standard input and `LOCKBOX_CONFIG_DIR` set to the tray's settings folder. Its messages go to `logs\<name>-<hash>.log` in the settings folder, and the last `lockbox: …` line is what the tray shows when it fails. Closing uses the same named event as `lockbox lock`. So the tray crashing or exiting never touches an open vault, a vault opened from the command line shows as open in the tray and can be locked from it, and the other way round.
+- **Locks every open vault** on: the shortcut (Ctrl+Alt+L by default), Windows locking the screen (Win+L, or the lid with "require sign-in"), sleep or hibernate, signing out or shutting down, and no keyboard or mouse input for the idle time (5, 15, 30 or 60 minutes, or never; default 30). The idle lock fires once per idle spell: a vault opened while still idle isn't locked again until there has been input. A vault still opening when a lock comes in is locked as soon as it opens.
+- Settings in `tray.txt` beside the vault list: `idle_minutes`, `lock_on_screen_lock`, `lock_on_sleep`, `hotkey` (e.g. `Ctrl+Shift+F12`, or `off`). The menu changes the first three; a line that doesn't parse keeps its default and shows a notice. If another program holds the shortcut, the menu says so under Lock automatically.
+- One tray per signed-in user (named mutex `Local\LockboxTray`); a second start says it's already running. It puts the icon back if Explorer restarts.
+
+**Decisions:**
+
+- **Win32 directly through `windows-sys`, not `tray-icon` and `eframe`** as plan.md listed: the tray needs one icon, one menu and one small window, and `windows-sys` is already a dependency. That avoids a GPU-drawn UI toolkit and its dependencies in the program that handles the password. The Windows code is in `src/win/` (`#![allow(unsafe_code)]`, a `// SAFETY:` note on each block); everything the tray decides is in `src/app.rs`, which has no Windows code and is unit-tested on any system.
+- Before sleep the tray waits up to 1.8 s for vaults to close (Windows gives about 2 s); a vault that takes longer finishes closing on its own, or as Windows freezes it and finishes on wake. Signing out waits up to 5 s.
+- Key memory isn't locked with `VirtualLock` (planned for this milestone in the format notes): the keys live in the `lockbox unlock` processes, not the tray, and are wiped on drop. Left as a known limit.
+
+Tests: `lockbox-vault` config tests (list format, edits, paths compared without case on Windows); `cli.rs` `the_vault_list_keeps_itself_and_can_be_edited`; `mount.rs` now checks the drive-letter default, `--at-folder`, the list's choice and the flag winning over it; 19 unit tests in `lockbox-tray` (menu ids, every trigger, idle once per spell, a lock while opening, exit waiting for closes, refresh following the command line and the disk, settings and shortcut parsing); `lockbox-cli/tests/tray.rs` on Windows: the password window (type, OK, Cancel, the red line), and the tray opening a real vault with a wrong then a right password, then locking it by the shortcut, a screen lock, sleep, from the menu after the command line opened it, and "Lock all and exit". Windows' messages are posted to the tray's window in that test; the real key presses, screen lock and sleep need his PC (below).
+
+## Next: milestone 8, right-click menu and installer
+
+**First, try the tray on JohnMark's PC** (needs the PC; none of it changes his machine's settings):
+
+1. Build: `cargo build --release -p lockbox-cli -p lockbox-tray`, then run `target\release\lockbox-tray.exe` (it finds `lockbox.exe` beside it).
+2. Lock a test folder with `lockbox lock` (it appears in the tray's menu), Unlock it from the tray, check it opens on a drive letter, Show files, then Lock.
+3. With it open: press Ctrl+Alt+L; then Win+L; then Sleep from the Start menu and wake it. Each time the vault should be locked (the drive gone) after.
+4. Set Lock automatically to 5 minutes, leave the PC alone for 5 minutes, and check it locked.
+5. Look at the password window and the menu at his screen's scaling, and say if anything reads badly.
+
+The heavy-load steps ran on his PC on 2026-12-12 (a lighter run: drive `V:` only, 20 kills, 5,000 exerciser steps): sections 1 to 3 pass after the long-path fix; the overnight soak (section 4) wasn't run, as the PC can't stay on overnight.
+
+**Then milestone 8** (plan.md section 5): "Lock with Lockbox" / "Unlock with Lockbox" on folders' right-click menu (`HKCU\Software\Classes\Directory\shell`, no administrator), and an installer that bundles WinFsp. Starting the tray when he signs in belongs there too (a `Run` key the installer writes).
+
+Open question from 2026-12-12, still his: a save that fails leaves a readable 0-byte file in its place rather than an error to the program. Milestone 7 didn't touch saving.

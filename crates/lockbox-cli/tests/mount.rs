@@ -98,7 +98,10 @@ fn unlock_opens_on_a_drive_letter_or_at_the_folder_and_lock_closes_it() {
     // `lockbox lock` put it on the list; by default it opens on a drive
     // letter, showing exactly what was locked, and the folder stays away.
     let listed = stdout(&env.run(&["vaults", "list"], ""));
-    assert!(listed.contains("Private\tlocked\topens at: drive"), "{listed}");
+    assert!(
+        listed.contains("Private\tlocked\topens at: drive"),
+        "{listed}"
+    );
     let (mut child, shown) = unlock(&env, &v, &[]);
     let shown_text = shown.to_str().unwrap().to_string();
     assert!(

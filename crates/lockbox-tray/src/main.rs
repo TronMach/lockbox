@@ -1,10 +1,16 @@
-//! Lockbox tray app. Milestone 7 adds the password window, vault list,
-//! hotkey and auto-lock.
+//! Lockbox tray app (`lockbox-tray.exe`). Starts with no console window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 fn main() {
-    println!(
-        "lockbox-tray {} (vault format {}): not built yet",
-        env!("CARGO_PKG_VERSION"),
-        lockbox_mount::supported_format()
-    );
+    #[cfg(windows)]
+    std::process::exit(lockbox_tray::win::start());
+
+    #[cfg(not(windows))]
+    {
+        eprintln!(
+            "lockbox-tray {} runs on Windows; use the lockbox command here",
+            env!("CARGO_PKG_VERSION")
+        );
+        std::process::exit(1);
+    }
 }

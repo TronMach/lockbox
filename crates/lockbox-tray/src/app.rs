@@ -1,0 +1,1322 @@
+//! What the tray app does, without any Windows code: the vaults and their
+//! states, the menu, and what each click, shortcut, screen lock, sleep or
+//! idle spell leads to.
+//!
+//! The Windows layer (`win`) feeds events in and carries out the
+//! [`Action`]s that come back: asking for a password, starting or closing
+//! a vault on a worker thread, showing a folder or a notice. Keeping the
+//! decisions here means they're tested on any system.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use lockbox_vault::config::{OpenAt, VaultEntry, VaultList};
+use lockbox_vault::vault;
+use zeroize::Zeroizing;
+
+use crate::opener::OpenError;
+use crate::settings::{IDLE_CHOICES, TraySettings};
+
+/// A vault's state as the tray sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultState {
+    Locked,
+    /// Its password is being checked and the drive mounted.
+    Opening,
+    /// Open; where, if the tray opened it (one opened from the command
+    /// line shows as open without a place).
+    Open(Option<String>),
+    /// Asked to close; saving and unmounting.
+    Closing,
+    /// No vault at its path any more (moved, deleted, or on a drive that
+    /// isn't connected).
+    Missing,
+}
+
+/// One vault in the menu.
+#[derive(Debug, Clone)]
+pub struct VaultView {
+    pub entry: VaultEntry,
+    pub state: VaultState,
+    /// Lock it as soon as it has opened (a lock came in while opening).
+    close_when_open: bool,
+    /// Opened as part of "Unlock all", so a wrong password is a notice
+    /// rather than another password window.
+    in_batch: bool,
+}
+
+/// What the Windows layer should do.
+#[derive(Debug)]
+pub enum Action {
+    /// Ask for the password for `vaults` (one, or every locked one), with
+    /// the problem from the last try if there was one.
+    AskPassword {
+        vaults: Vec<PathBuf>,
+        title: String,
+        problem: Option<String>,
+    },
+    /// Start the vault on a worker thread (`Opener::open`), then call
+    /// [`App::open_finished`].
+    Open {
+        vault: PathBuf,
+        open_at: OpenAt,
+        password: Arc<Zeroizing<String>>,
+    },
+    /// Close the vault on a worker thread (`opener::close`), then call
+    /// [`App::close_finished`].
+    Close { vault: PathBuf },
+    /// Show this folder or drive in Explorer.
+    ShowFolder(String),
+    /// Ask for the path of a vault to add, then call [`App::add_vault`].
+    AskVaultPath { problem: Option<String> },
+    /// Show a short notice from the tray icon.
+    Notify { title: String, text: String },
+    /// Every vault is closed and the app was asked to exit.
+    Quit,
+}
+
+/// What made every open vault lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Trigger {
+    Menu,
+    Hotkey,
+    ScreenLock,
+    Sleep,
+    Idle,
+    Exit,
+}
+
+/// A menu command. Its id is what the menu returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Unlock(usize),
+    Lock(usize),
+    Show(usize),
+    OpenAtDrive(usize),
+    OpenAtFolder(usize),
+    Remove(usize),
+    UnlockAll,
+    LockAll,
+    AddVault,
+    ToggleScreenLock,
+    ToggleSleep,
+    SetIdle(u32),
+    Exit,
+}
+
+const VAULT_BASE: u32 = 2000;
+const PER_VAULT: u32 = 16;
+const IDLE_BASE: u32 = 100;
+
+impl Command {
+    /// The menu id for this command (never 0, which a menu returns when
+    /// nothing was chosen).
+    pub fn id(self) -> u32 {
+        let v = |i: usize, k: u32| VAULT_BASE + i as u32 * PER_VAULT + k;
+        match self {
+            Command::UnlockAll => 1,
+            Command::LockAll => 2,
+            Command::AddVault => 3,
+            Command::ToggleScreenLock => 4,
+            Command::ToggleSleep => 5,
+            Command::Exit => 6,
+            Command::SetIdle(m) => IDLE_BASE + m,
+            Command::Unlock(i) => v(i, 0),
+            Command::Lock(i) => v(i, 1),
+            Command::Show(i) => v(i, 2),
+            Command::OpenAtDrive(i) => v(i, 3),
+            Command::OpenAtFolder(i) => v(i, 4),
+            Command::Remove(i) => v(i, 5),
+        }
+    }
+
+    /// The command for a menu id.
+    pub fn from_id(id: u32) -> Option<Self> {
+        Some(match id {
+            1 => Command::UnlockAll,
+            2 => Command::LockAll,
+            3 => Command::AddVault,
+            4 => Command::ToggleScreenLock,
+            5 => Command::ToggleSleep,
+            6 => Command::Exit,
+            id if (IDLE_BASE..IDLE_BASE + 24 * 60 + 1).contains(&id) => {
+                Command::SetIdle(id - IDLE_BASE)
+            }
+            id if id >= VAULT_BASE => {
+                let i = ((id - VAULT_BASE) / PER_VAULT) as usize;
+                match (id - VAULT_BASE) % PER_VAULT {
+                    0 => Command::Unlock(i),
+                    1 => Command::Lock(i),
+                    2 => Command::Show(i),
+                    3 => Command::OpenAtDrive(i),
+                    4 => Command::OpenAtFolder(i),
+                    5 => Command::Remove(i),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// A menu line, drawn by the Windows layer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MenuItem {
+    Item {
+        id: u32,
+        label: String,
+        enabled: bool,
+        checked: bool,
+        /// Shown in bold: what a double-click does.
+        default: bool,
+    },
+    Separator,
+    Submenu {
+        label: String,
+        items: Vec<MenuItem>,
+    },
+}
+
+fn item(cmd: Command, label: impl Into<String>, enabled: bool) -> MenuItem {
+    MenuItem::Item {
+        id: cmd.id(),
+        label: label.into(),
+        enabled,
+        checked: false,
+        default: false,
+    }
+}
+
+fn check(cmd: Command, label: impl Into<String>, checked: bool) -> MenuItem {
+    MenuItem::Item {
+        id: cmd.id(),
+        label: label.into(),
+        enabled: true,
+        checked,
+        default: false,
+    }
+}
+
+/// Looks at the disk and at running mounts, so tests can fake both.
+pub trait Probe {
+    /// Whether a vault (its header) is at `vault`.
+    fn exists(&self, vault: &Path) -> bool;
+    /// Whether the vault at `vault` is open in a running `lockbox`.
+    fn is_mounted(&self, vault: &Path) -> bool;
+}
+
+/// The real disk and the real mounts.
+pub struct SystemProbe;
+
+impl Probe for SystemProbe {
+    fn exists(&self, vault: &Path) -> bool {
+        vault.join(vault::HEADER_FILE).is_file()
+    }
+    fn is_mounted(&self, vault: &Path) -> bool {
+        lockbox_mount::is_mounted(vault)
+    }
+}
+
+/// Fires once each time input stops for the idle limit.
+#[derive(Debug, Default)]
+pub struct IdleWatch {
+    fired: bool,
+}
+
+impl IdleWatch {
+    /// `idle` is how long since the last keyboard or mouse input. Returns
+    /// `true` the first time it reaches `limit`; again only after input.
+    pub fn check(&mut self, idle: Duration, limit: Option<Duration>) -> bool {
+        match limit {
+            Some(limit) if idle >= limit => !std::mem::replace(&mut self.fired, true),
+            _ => {
+                self.fired = false;
+                false
+            }
+        }
+    }
+}
+
+/// The tray app's state.
+pub struct App {
+    config_dir: PathBuf,
+    pub settings: TraySettings,
+    vaults: Vec<VaultView>,
+    idle: IdleWatch,
+    quitting: bool,
+    /// Why the shortcut isn't working, if it isn't (shown in the menu).
+    pub hotkey_problem: Option<String>,
+}
+
+impl App {
+    /// Loads the settings and the vault list from `config_dir`. Problems
+    /// come back as notices; the app still starts.
+    pub fn load(config_dir: &Path, probe: &dyn Probe) -> (Self, Vec<Action>) {
+        let mut notices = Vec::new();
+        let settings = match TraySettings::load_from(config_dir) {
+            Ok((s, problems)) => {
+                for p in problems {
+                    notices.push(notice("Lockbox settings", p));
+                }
+                s
+            }
+            Err(e) => {
+                notices.push(notice("Lockbox settings", format!("{e:#}")));
+                TraySettings::default()
+            }
+        };
+        let mut app = Self {
+            config_dir: config_dir.to_path_buf(),
+            settings,
+            vaults: Vec::new(),
+            idle: IdleWatch::default(),
+            quitting: false,
+            hotkey_problem: None,
+        };
+        if let Err(e) = app.refresh(probe) {
+            notices.push(notice("Lockbox's list of vaults", format!("{e:#}")));
+        }
+        (app, notices)
+    }
+
+    /// The vaults, in the list's order.
+    pub fn vaults(&self) -> &[VaultView] {
+        &self.vaults
+    }
+
+    fn index(&self, vault: &Path) -> Option<usize> {
+        self.vaults
+            .iter()
+            .position(|v| lockbox_vault::fsutil::same_path(&v.entry.path, vault))
+    }
+
+    /// Re-reads the vault list (the command line may have changed it) and
+    /// which vaults are open. A vault being opened or closed keeps that
+    /// state until its worker reports back.
+    pub fn refresh(&mut self, probe: &dyn Probe) -> Result<()> {
+        let list = VaultList::load_from(&self.config_dir)?;
+        let mut next = Vec::with_capacity(list.entries.len());
+        for entry in list.entries {
+            let old = self.index(&entry.path).map(|i| self.vaults[i].clone());
+            let mut view = old.unwrap_or(VaultView {
+                entry: entry.clone(),
+                state: VaultState::Locked,
+                close_when_open: false,
+                in_batch: false,
+            });
+            view.entry = entry;
+            view.state = match view.state {
+                s @ (VaultState::Opening | VaultState::Closing) => s,
+                old => {
+                    if !probe.exists(&view.entry.path) {
+                        VaultState::Missing
+                    } else if probe.is_mounted(&view.entry.path) {
+                        match old {
+                            VaultState::Open(at) => VaultState::Open(at),
+                            _ => VaultState::Open(None),
+                        }
+                    } else {
+                        VaultState::Locked
+                    }
+                }
+            };
+            next.push(view);
+        }
+        self.vaults = next;
+        Ok(())
+    }
+
+    /// Whether any vault is open, opening or closing.
+    pub fn any_open(&self) -> bool {
+        self.vaults.iter().any(|v| {
+            matches!(
+                v.state,
+                VaultState::Open(_) | VaultState::Opening | VaultState::Closing
+            )
+        })
+    }
+
+    /// The tray icon's tooltip.
+    pub fn tooltip(&self) -> String {
+        let open = self
+            .vaults
+            .iter()
+            .filter(|v| matches!(v.state, VaultState::Open(_)))
+            .count();
+        match open {
+            0 => "Lockbox: all vaults locked".to_string(),
+            1 => "Lockbox: 1 vault open".to_string(),
+            n => format!("Lockbox: {n} vaults open"),
+        }
+    }
+
+    /// The menu, as it should look now.
+    pub fn menu(&self) -> Vec<MenuItem> {
+        let mut items = Vec::new();
+        if self.vaults.is_empty() {
+            items.push(MenuItem::Item {
+                id: 0,
+                label: "No vaults yet: lock a folder, or add a vault".to_string(),
+                enabled: false,
+                checked: false,
+                default: false,
+            });
+        }
+        for (i, v) in self.vaults.iter().enumerate() {
+            let name = v.entry.display_name();
+            let state = match &v.state {
+                VaultState::Locked => "locked".to_string(),
+                VaultState::Opening => "opening...".to_string(),
+                VaultState::Open(Some(at)) => format!("open at {at}"),
+                VaultState::Open(None) => "open".to_string(),
+                VaultState::Closing => "locking...".to_string(),
+                VaultState::Missing => "not found".to_string(),
+            };
+            let locked = v.state == VaultState::Locked;
+            let open = matches!(v.state, VaultState::Open(_));
+            let shown = matches!(v.state, VaultState::Open(Some(_)));
+            let on_drive = matches!(v.entry.open_at, OpenAt::Drive(_));
+            let drive_label = match v.entry.open_at {
+                OpenAt::Drive(Some(c)) => format!("Open on drive {c}:"),
+                _ => "Open on a drive letter".to_string(),
+            };
+            let mut sub = vec![
+                MenuItem::Item {
+                    id: Command::Unlock(i).id(),
+                    label: "Unlock...".to_string(),
+                    enabled: locked,
+                    checked: false,
+                    default: locked,
+                },
+                MenuItem::Item {
+                    id: Command::Show(i).id(),
+                    label: "Show files".to_string(),
+                    enabled: shown,
+                    checked: false,
+                    default: shown,
+                },
+                item(Command::Lock(i), "Lock", open),
+                MenuItem::Separator,
+                check(Command::OpenAtDrive(i), drive_label, on_drive),
+                check(
+                    Command::OpenAtFolder(i),
+                    "Open where its folder was",
+                    !on_drive,
+                ),
+                MenuItem::Separator,
+                item(
+                    Command::Remove(i),
+                    "Remove from this list",
+                    locked || v.state == VaultState::Missing,
+                ),
+            ];
+            if !on_drive {
+                sub.insert(
+                    6,
+                    MenuItem::Item {
+                        id: 0,
+                        label: "(git, cargo and .NET builds can fail there)".to_string(),
+                        enabled: false,
+                        checked: false,
+                        default: false,
+                    },
+                );
+            }
+            items.push(MenuItem::Submenu {
+                label: format!("{name}: {state}"),
+                items: sub,
+            });
+        }
+        let any_locked = self.vaults.iter().any(|v| v.state == VaultState::Locked);
+        let any_open = self
+            .vaults
+            .iter()
+            .any(|v| matches!(v.state, VaultState::Open(_) | VaultState::Opening));
+        items.push(MenuItem::Separator);
+        items.push(item(Command::UnlockAll, "Unlock all...", any_locked));
+        let lock_all = match (self.settings.hotkey, &self.hotkey_problem) {
+            (Some(k), None) => format!("Lock all\t{k}"),
+            _ => "Lock all".to_string(),
+        };
+        items.push(item(Command::LockAll, lock_all, any_open));
+        items.push(MenuItem::Separator);
+        items.push(item(Command::AddVault, "Add a vault...", true));
+        let mut auto = vec![
+            check(
+                Command::ToggleScreenLock,
+                "When the screen locks",
+                self.settings.lock_on_screen_lock,
+            ),
+            check(
+                Command::ToggleSleep,
+                "When the PC sleeps",
+                self.settings.lock_on_sleep,
+            ),
+            MenuItem::Separator,
+        ];
+        for m in IDLE_CHOICES {
+            let label = match m {
+                0 => "Never when idle".to_string(),
+                m => format!("After {m} minutes idle"),
+            };
+            auto.push(check(
+                Command::SetIdle(m),
+                label,
+                self.settings.idle_minutes == m,
+            ));
+        }
+        if !IDLE_CHOICES.contains(&self.settings.idle_minutes) {
+            auto.push(check(
+                Command::SetIdle(self.settings.idle_minutes),
+                format!("After {} minutes idle", self.settings.idle_minutes),
+                true,
+            ));
+        }
+        if let Some(problem) = &self.hotkey_problem {
+            auto.push(MenuItem::Separator);
+            auto.push(MenuItem::Item {
+                id: 0,
+                label: problem.clone(),
+                enabled: false,
+                checked: false,
+                default: false,
+            });
+        }
+        items.push(MenuItem::Submenu {
+            label: "Lock automatically".to_string(),
+            items: auto,
+        });
+        items.push(MenuItem::Separator);
+        items.push(item(
+            Command::Exit,
+            if self.any_open() {
+                "Lock all and exit"
+            } else {
+                "Exit"
+            },
+            true,
+        ));
+        items
+    }
+
+    /// A menu choice.
+    pub fn command(&mut self, cmd: Command) -> Vec<Action> {
+        let valid = |i: usize| i < self.vaults.len();
+        match cmd {
+            Command::Unlock(i) if valid(i) && self.vaults[i].state == VaultState::Locked => {
+                vec![Action::AskPassword {
+                    vaults: vec![self.vaults[i].entry.path.clone()],
+                    title: format!("Unlock {}", self.vaults[i].entry.display_name()),
+                    problem: None,
+                }]
+            }
+            Command::Lock(i) if valid(i) => self.lock_one(i),
+            Command::Show(i) if valid(i) => match &self.vaults[i].state {
+                VaultState::Open(Some(at)) => vec![Action::ShowFolder(at.clone())],
+                _ => vec![],
+            },
+            Command::OpenAtDrive(i) if valid(i) => self.set_open_at(i, OpenAt::Drive(None)),
+            Command::OpenAtFolder(i) if valid(i) => self.set_open_at(i, OpenAt::Folder),
+            Command::Remove(i) if valid(i) => {
+                let path = self.vaults[i].entry.path.clone();
+                match self.edit_list(|list| Ok(list.remove(&path))) {
+                    Ok(()) => {
+                        self.vaults.remove(i);
+                        vec![]
+                    }
+                    Err(e) => vec![notice("Couldn't change the list", format!("{e:#}"))],
+                }
+            }
+            Command::UnlockAll => {
+                let locked: Vec<PathBuf> = self
+                    .vaults
+                    .iter()
+                    .filter(|v| v.state == VaultState::Locked)
+                    .map(|v| v.entry.path.clone())
+                    .collect();
+                if locked.is_empty() {
+                    return vec![];
+                }
+                let title = if locked.len() == 1 {
+                    format!("Unlock {}", lockbox_vault::config::display_name(&locked[0]))
+                } else {
+                    format!("Unlock {} vaults", locked.len())
+                };
+                vec![Action::AskPassword {
+                    vaults: locked,
+                    title,
+                    problem: None,
+                }]
+            }
+            Command::LockAll => self.lock_all(Trigger::Menu),
+            Command::AddVault => vec![Action::AskVaultPath { problem: None }],
+            Command::ToggleScreenLock => {
+                self.settings.lock_on_screen_lock = !self.settings.lock_on_screen_lock;
+                self.save_settings()
+            }
+            Command::ToggleSleep => {
+                self.settings.lock_on_sleep = !self.settings.lock_on_sleep;
+                self.save_settings()
+            }
+            Command::SetIdle(m) => {
+                self.settings.idle_minutes = m;
+                self.save_settings()
+            }
+            Command::Exit => {
+                self.quitting = true;
+                self.lock_all(Trigger::Exit)
+            }
+            _ => vec![],
+        }
+    }
+
+    fn save_settings(&mut self) -> Vec<Action> {
+        match self.settings.save_to(&self.config_dir) {
+            Ok(()) => vec![],
+            Err(e) => vec![notice("Couldn't save the settings", format!("{e:#}"))],
+        }
+    }
+
+    fn edit_list(&self, change: impl FnOnce(&mut VaultList) -> Result<bool>) -> Result<()> {
+        let mut list = VaultList::load_from(&self.config_dir)?;
+        if change(&mut list)? {
+            list.save_to(&self.config_dir)?;
+        }
+        Ok(())
+    }
+
+    fn set_open_at(&mut self, i: usize, open_at: OpenAt) -> Vec<Action> {
+        // Keep a chosen letter when switching back to a drive.
+        let open_at = match (open_at, self.vaults[i].entry.open_at) {
+            (OpenAt::Drive(None), OpenAt::Drive(Some(c))) => OpenAt::Drive(Some(c)),
+            (o, _) => o,
+        };
+        let path = self.vaults[i].entry.path.clone();
+        match self.edit_list(|list| {
+            list.add(&path)?;
+            Ok(list.set_open_at(&path, open_at))
+        }) {
+            Ok(()) => {
+                self.vaults[i].entry.open_at = open_at;
+                vec![]
+            }
+            Err(e) => vec![notice("Couldn't change the list", format!("{e:#}"))],
+        }
+    }
+
+    /// The password window's answer for `vaults`.
+    pub fn password_entered(
+        &mut self,
+        vaults: &[PathBuf],
+        password: Zeroizing<String>,
+    ) -> Vec<Action> {
+        let password = Arc::new(password);
+        let batch = vaults.len() > 1;
+        let mut actions = Vec::new();
+        for path in vaults {
+            let Some(i) = self.index(path) else { continue };
+            let v = &mut self.vaults[i];
+            if v.state != VaultState::Locked {
+                continue;
+            }
+            v.state = VaultState::Opening;
+            v.close_when_open = false;
+            v.in_batch = batch;
+            actions.push(Action::Open {
+                vault: v.entry.path.clone(),
+                open_at: v.entry.open_at,
+                password: Arc::clone(&password),
+            });
+        }
+        actions
+    }
+
+    /// A worker finished opening `vault`.
+    pub fn open_finished(
+        &mut self,
+        vault: &Path,
+        result: Result<String, OpenError>,
+    ) -> Vec<Action> {
+        let Some(i) = self.index(vault) else {
+            return vec![];
+        };
+        let v = &mut self.vaults[i];
+        match result {
+            Ok(at) => {
+                v.state = VaultState::Open(Some(at));
+                if std::mem::take(&mut v.close_when_open) || self.quitting {
+                    return self.lock_one(i);
+                }
+                vec![]
+            }
+            Err(e) => {
+                v.state = VaultState::Locked;
+                let name = v.entry.display_name();
+                let mut actions = Vec::new();
+                if e.wrong_password && !v.in_batch && !v.close_when_open && !self.quitting {
+                    actions.push(Action::AskPassword {
+                        vaults: vec![v.entry.path.clone()],
+                        title: format!("Unlock {name}"),
+                        problem: Some("That password didn't open it. Try again.".to_string()),
+                    });
+                } else if !v.close_when_open {
+                    let text = if e.wrong_password {
+                        "The password didn't open it. Unlock it on its own to try another."
+                            .to_string()
+                    } else {
+                        e.message
+                    };
+                    actions.push(notice(&format!("{name} didn't open"), text));
+                }
+                v.close_when_open = false;
+                actions.extend(self.quit_if_done());
+                actions
+            }
+        }
+    }
+
+    /// A worker finished closing `vault`.
+    pub fn close_finished(&mut self, vault: &Path, result: Result<(), String>) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if let Some(i) = self.index(vault) {
+            let v = &mut self.vaults[i];
+            match result {
+                Ok(()) => v.state = VaultState::Locked,
+                Err(e) => {
+                    // Still open (the close timed out); show it as open.
+                    v.state = VaultState::Open(None);
+                    actions.push(notice(
+                        &format!("{} didn't lock", v.entry.display_name()),
+                        e,
+                    ));
+                    if self.quitting {
+                        // Don't leave without saying; the vault stays open.
+                        self.quitting = false;
+                    }
+                }
+            }
+        }
+        actions.extend(self.quit_if_done());
+        actions
+    }
+
+    fn quit_if_done(&mut self) -> Vec<Action> {
+        if self.quitting && !self.any_open() {
+            vec![Action::Quit]
+        } else {
+            vec![]
+        }
+    }
+
+    fn lock_one(&mut self, i: usize) -> Vec<Action> {
+        let v = &mut self.vaults[i];
+        match v.state {
+            VaultState::Open(_) => {
+                v.state = VaultState::Closing;
+                vec![Action::Close {
+                    vault: v.entry.path.clone(),
+                }]
+            }
+            VaultState::Opening => {
+                v.close_when_open = true;
+                vec![]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// Locks every open vault.
+    pub fn lock_all(&mut self, trigger: Trigger) -> Vec<Action> {
+        let mut actions = Vec::new();
+        for i in 0..self.vaults.len() {
+            actions.extend(self.lock_one(i));
+        }
+        if trigger == Trigger::Exit {
+            actions.extend(self.quit_if_done());
+        }
+        actions
+    }
+
+    /// The shortcut was pressed.
+    pub fn hotkey(&mut self) -> Vec<Action> {
+        self.lock_all(Trigger::Hotkey)
+    }
+
+    /// Windows locked the screen.
+    pub fn screen_locked(&mut self) -> Vec<Action> {
+        if self.settings.lock_on_screen_lock {
+            self.lock_all(Trigger::ScreenLock)
+        } else {
+            vec![]
+        }
+    }
+
+    /// The PC is going to sleep or hibernate.
+    pub fn suspending(&mut self) -> Vec<Action> {
+        if self.settings.lock_on_sleep {
+            self.lock_all(Trigger::Sleep)
+        } else {
+            vec![]
+        }
+    }
+
+    /// Called every few seconds with the time since the last input.
+    pub fn idle_tick(&mut self, idle: Duration) -> Vec<Action> {
+        let fire = self.idle.check(idle, self.settings.idle_limit());
+        if fire && self.any_open() {
+            self.lock_all(Trigger::Idle)
+        } else {
+            vec![]
+        }
+    }
+
+    /// The "Add a vault" window's answer.
+    pub fn add_vault(&mut self, text: &str, probe: &dyn Probe) -> Vec<Action> {
+        let text = text.trim().trim_matches('"');
+        if text.is_empty() {
+            return vec![];
+        }
+        let root = match vault::resolve(Path::new(text)) {
+            Ok(root) => root,
+            Err(e) => {
+                return vec![Action::AskVaultPath {
+                    problem: Some(format!("{e:#}")),
+                }];
+            }
+        };
+        if let Err(e) = self.edit_list(|list| list.add(&root)) {
+            return vec![notice("Couldn't change the list", format!("{e:#}"))];
+        }
+        if let Err(e) = self.refresh(probe) {
+            return vec![notice("Lockbox's list of vaults", format!("{e:#}"))];
+        }
+        vec![]
+    }
+
+    /// The settings changed the shortcut, or registering it failed.
+    pub fn set_hotkey_problem(&mut self, problem: Option<String>) {
+        self.hotkey_problem = problem;
+    }
+}
+
+fn notice(title: &str, text: impl Into<String>) -> Action {
+    Action::Notify {
+        title: title.to_string(),
+        text: text.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::collections::HashSet;
+
+    /// Fakes the disk and the mounts.
+    #[derive(Default)]
+    struct FakeProbe {
+        missing: RefCell<HashSet<PathBuf>>,
+        mounted: RefCell<HashSet<PathBuf>>,
+    }
+
+    impl Probe for FakeProbe {
+        fn exists(&self, vault: &Path) -> bool {
+            !self.missing.borrow().contains(vault)
+        }
+        fn is_mounted(&self, vault: &Path) -> bool {
+            self.mounted.borrow().contains(vault)
+        }
+    }
+
+    struct Setup {
+        dir: tempfile::TempDir,
+        probe: FakeProbe,
+        a: PathBuf,
+        b: PathBuf,
+    }
+
+    fn setup() -> Setup {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("Taxes.lockbox");
+        let b = dir.path().join("Photos.lockbox");
+        let mut list = VaultList::default();
+        list.add(&a).unwrap();
+        list.add(&b).unwrap();
+        list.save_to(dir.path()).unwrap();
+        Setup {
+            dir,
+            probe: FakeProbe::default(),
+            a,
+            b,
+        }
+    }
+
+    fn app(s: &Setup) -> App {
+        let (app, notices) = App::load(s.dir.path(), &s.probe);
+        assert!(notices.is_empty(), "{notices:?}");
+        app
+    }
+
+    fn pw(text: &str) -> Zeroizing<String> {
+        Zeroizing::new(text.to_string())
+    }
+
+    fn opens(actions: &[Action]) -> Vec<PathBuf> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Open { vault, .. } => Some(vault.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn closes(actions: &[Action]) -> Vec<PathBuf> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Close { vault } => Some(vault.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn open_ok(app: &mut App, v: &Path, at: &str) {
+        let actions = app.open_finished(v, Ok(at.to_string()));
+        assert!(actions.is_empty(), "{actions:?}");
+    }
+
+    #[test]
+    fn command_ids_round_trip() {
+        let all = [
+            Command::Unlock(0),
+            Command::Lock(3),
+            Command::Show(7),
+            Command::OpenAtDrive(1),
+            Command::OpenAtFolder(200),
+            Command::Remove(2),
+            Command::UnlockAll,
+            Command::LockAll,
+            Command::AddVault,
+            Command::ToggleScreenLock,
+            Command::ToggleSleep,
+            Command::SetIdle(0),
+            Command::SetIdle(30),
+            Command::SetIdle(1440),
+            Command::Exit,
+        ];
+        let mut ids = HashSet::new();
+        for c in all {
+            assert_ne!(c.id(), 0);
+            assert!(c.id() <= u32::from(u16::MAX), "menu ids are 16 bits");
+            assert!(ids.insert(c.id()), "{c:?} shares an id");
+            assert_eq!(Command::from_id(c.id()), Some(c));
+        }
+        assert_eq!(Command::from_id(0), None);
+        assert_eq!(Command::from_id(2000 + 6), None);
+    }
+
+    #[test]
+    fn unlock_asks_then_opens_where_the_list_says() {
+        let s = setup();
+        let mut app = app(&s);
+        assert_eq!(app.vaults().len(), 2);
+        let actions = app.command(Command::Unlock(0));
+        let [
+            Action::AskPassword {
+                vaults,
+                title,
+                problem,
+            },
+        ] = &actions[..]
+        else {
+            panic!("{actions:?}")
+        };
+        assert_eq!(vaults, &vec![s.a.clone()]);
+        assert_eq!(title, "Unlock Taxes");
+        assert!(problem.is_none());
+
+        let actions = app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        let [
+            Action::Open {
+                vault,
+                open_at,
+                password,
+            },
+        ] = &actions[..]
+        else {
+            panic!("{actions:?}")
+        };
+        assert_eq!(vault, &s.a);
+        assert_eq!(*open_at, OpenAt::Drive(None));
+        assert_eq!(password.as_str(), "pw");
+        assert_eq!(app.vaults()[0].state, VaultState::Opening);
+        assert!(app.any_open());
+
+        open_ok(&mut app, &s.a, "V:\\");
+        assert_eq!(app.vaults()[0].state, VaultState::Open(Some("V:\\".into())));
+        assert_eq!(app.tooltip(), "Lockbox: 1 vault open");
+        let actions = app.command(Command::Show(0));
+        assert!(matches!(&actions[..], [Action::ShowFolder(p)] if p == "V:\\"));
+        // Not locked, so no second unlock.
+        assert!(app.command(Command::Unlock(0)).is_empty());
+
+        let actions = app.command(Command::Lock(0));
+        assert_eq!(closes(&actions), vec![s.a.clone()]);
+        assert_eq!(app.vaults()[0].state, VaultState::Closing);
+        assert!(app.close_finished(&s.a, Ok(())).is_empty());
+        assert_eq!(app.vaults()[0].state, VaultState::Locked);
+        assert_eq!(app.tooltip(), "Lockbox: all vaults locked");
+    }
+
+    #[test]
+    fn a_wrong_password_asks_again_but_not_in_a_batch() {
+        let s = setup();
+        let mut app = app(&s);
+        app.password_entered(std::slice::from_ref(&s.a), pw("nope"));
+        let wrong = OpenError {
+            message: "wrong password (or the vault header is damaged)".into(),
+            wrong_password: true,
+        };
+        let actions = app.open_finished(&s.a, Err(wrong.clone()));
+        assert!(
+            matches!(
+                &actions[..],
+                [Action::AskPassword {
+                    problem: Some(_),
+                    ..
+                }]
+            ),
+            "{actions:?}"
+        );
+        assert_eq!(app.vaults()[0].state, VaultState::Locked);
+
+        // "Unlock all": one password for both; a failure is a notice.
+        let actions = app.command(Command::UnlockAll);
+        let [Action::AskPassword { vaults, title, .. }] = &actions[..] else {
+            panic!("{actions:?}")
+        };
+        assert_eq!(vaults.len(), 2);
+        assert_eq!(title, "Unlock 2 vaults");
+        let actions = app.password_entered(vaults, pw("shared"));
+        assert_eq!(opens(&actions), vec![s.a.clone(), s.b.clone()]);
+        let actions = app.open_finished(&s.a, Err(wrong));
+        assert!(
+            matches!(&actions[..], [Action::Notify { .. }]),
+            "{actions:?}"
+        );
+        open_ok(&mut app, &s.b, "W:\\");
+        let other = app.open_finished(
+            &s.b,
+            Err(OpenError {
+                message: "late".into(),
+                wrong_password: false,
+            }),
+        );
+        assert!(matches!(&other[..], [Action::Notify { .. }]));
+    }
+
+    #[test]
+    fn every_trigger_locks_every_open_vault_when_turned_on() {
+        let s = setup();
+        let mut app = app(&s);
+        let open_both = |app: &mut App| {
+            app.password_entered(&[s.a.clone(), s.b.clone()], pw("pw"));
+            open_ok(app, &s.a, "V:\\");
+            open_ok(app, &s.b, "W:\\");
+        };
+        let finish = |app: &mut App, actions: Vec<Action>| {
+            let c = closes(&actions);
+            for v in &c {
+                app.close_finished(v, Ok(()));
+            }
+            c.len()
+        };
+
+        open_both(&mut app);
+        let a = app.hotkey();
+        assert_eq!(finish(&mut app, a), 2);
+        assert!(!app.any_open());
+
+        open_both(&mut app);
+        let a = app.screen_locked();
+        assert_eq!(finish(&mut app, a), 2);
+        open_both(&mut app);
+        let a = app.suspending();
+        assert_eq!(finish(&mut app, a), 2);
+
+        // Turned off: nothing happens.
+        app.command(Command::ToggleScreenLock);
+        app.command(Command::ToggleSleep);
+        open_both(&mut app);
+        assert!(app.screen_locked().is_empty());
+        assert!(app.suspending().is_empty());
+        let a = app.command(Command::LockAll);
+        assert_eq!(finish(&mut app, a), 2);
+
+        // The toggles were saved.
+        let (saved, _) = TraySettings::load_from(s.dir.path()).unwrap();
+        assert!(!saved.lock_on_screen_lock && !saved.lock_on_sleep);
+    }
+
+    #[test]
+    fn idle_locks_once_per_idle_spell() {
+        let s = setup();
+        let mut app = app(&s);
+        app.command(Command::SetIdle(5));
+        let min = |m: u64| Duration::from_secs(m * 60);
+        // Nothing open: nothing to lock.
+        assert!(app.idle_tick(min(6)).is_empty());
+        assert!(app.idle_tick(min(0)).is_empty());
+
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        assert!(app.idle_tick(min(4)).is_empty());
+        let actions = app.idle_tick(min(5));
+        assert_eq!(closes(&actions), vec![s.a.clone()]);
+        app.close_finished(&s.a, Ok(()));
+
+        // Still idle: opened again (from the command line, say), it isn't
+        // locked again until there's been input and another spell.
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        assert!(app.idle_tick(min(7)).is_empty());
+        assert!(app.idle_tick(Duration::from_secs(1)).is_empty());
+        assert_eq!(closes(&app.idle_tick(min(5))), vec![s.a.clone()]);
+        app.close_finished(&s.a, Ok(()));
+
+        app.command(Command::SetIdle(0));
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        assert!(app.idle_tick(min(600)).is_empty());
+        assert_eq!(
+            TraySettings::load_from(s.dir.path())
+                .unwrap()
+                .0
+                .idle_minutes,
+            0
+        );
+    }
+
+    #[test]
+    fn a_lock_while_opening_waits_for_the_open() {
+        let s = setup();
+        let mut app = app(&s);
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        assert!(app.hotkey().is_empty(), "nothing to close yet");
+        let actions = app.open_finished(&s.a, Ok("V:\\".into()));
+        assert_eq!(closes(&actions), vec![s.a.clone()]);
+
+        // If that open fails instead, there's nothing to say.
+        app.close_finished(&s.a, Ok(()));
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        app.screen_locked();
+        let actions = app.open_finished(
+            &s.a,
+            Err(OpenError {
+                message: "wrong password".into(),
+                wrong_password: true,
+            }),
+        );
+        assert!(actions.is_empty(), "{actions:?}");
+    }
+
+    #[test]
+    fn exit_locks_everything_first() {
+        let s = setup();
+        let mut app = app(&s);
+        // Nothing open: exits at once.
+        let actions = app.command(Command::Exit);
+        assert!(matches!(&actions[..], [Action::Quit]), "{actions:?}");
+
+        let s = setup();
+        let mut app = self::app(&s);
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        assert!(
+            app.menu()
+                .iter()
+                .any(|m| matches!(m, MenuItem::Item { label, .. } if label == "Lock all and exit"))
+        );
+        let actions = app.command(Command::Exit);
+        assert_eq!(closes(&actions), vec![s.a.clone()]);
+        let actions = app.close_finished(&s.a, Ok(()));
+        assert!(matches!(&actions[..], [Action::Quit]), "{actions:?}");
+
+        // A vault that won't close stops the exit, with a notice.
+        let s = setup();
+        let mut app = self::app(&s);
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        app.command(Command::Exit);
+        let actions = app.close_finished(&s.a, Err("files in use".into()));
+        assert!(
+            matches!(&actions[..], [Action::Notify { .. }]),
+            "{actions:?}"
+        );
+        assert_eq!(app.vaults()[0].state, VaultState::Open(None));
+    }
+
+    #[test]
+    fn refresh_follows_the_command_line_and_the_disk() {
+        let s = setup();
+        let mut app = app(&s);
+        // Opened from the command line.
+        s.probe.mounted.borrow_mut().insert(s.b.clone());
+        app.refresh(&s.probe).unwrap();
+        assert_eq!(app.vaults()[1].state, VaultState::Open(None));
+        assert_eq!(closes(&app.hotkey()), vec![s.b.clone()]);
+        // Closing keeps its state until the worker reports.
+        app.refresh(&s.probe).unwrap();
+        assert_eq!(app.vaults()[1].state, VaultState::Closing);
+        s.probe.mounted.borrow_mut().clear();
+        app.close_finished(&s.b, Ok(()));
+        app.refresh(&s.probe).unwrap();
+        assert_eq!(app.vaults()[1].state, VaultState::Locked);
+
+        // A tray-opened vault keeps its place while it stays mounted, and
+        // turns locked when its process ends.
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        s.probe.mounted.borrow_mut().insert(s.a.clone());
+        app.refresh(&s.probe).unwrap();
+        assert_eq!(app.vaults()[0].state, VaultState::Open(Some("V:\\".into())));
+        s.probe.mounted.borrow_mut().clear();
+        app.refresh(&s.probe).unwrap();
+        assert_eq!(app.vaults()[0].state, VaultState::Locked);
+
+        // Missing from disk; removed from the list by the command line.
+        s.probe.missing.borrow_mut().insert(s.b.clone());
+        app.refresh(&s.probe).unwrap();
+        assert_eq!(app.vaults()[1].state, VaultState::Missing);
+        let mut list = VaultList::load_from(s.dir.path()).unwrap();
+        list.remove(&s.a);
+        list.save_to(s.dir.path()).unwrap();
+        app.refresh(&s.probe).unwrap();
+        assert_eq!(app.vaults().len(), 1);
+        assert_eq!(app.vaults()[0].entry.path, s.b);
+    }
+
+    #[test]
+    fn where_it_opens_and_the_list_are_saved() {
+        let s = setup();
+        let mut app = app(&s);
+        assert!(app.command(Command::OpenAtFolder(0)).is_empty());
+        let list = VaultList::load_from(s.dir.path()).unwrap();
+        assert_eq!(list.get(&s.a).unwrap().open_at, OpenAt::Folder);
+        let menu = app.menu();
+        let MenuItem::Submenu { label, items } = &menu[0] else {
+            panic!("{menu:?}")
+        };
+        assert_eq!(label, "Taxes: locked");
+        assert!(items.iter().any(|m| matches!(m,
+            MenuItem::Item { id, checked: true, .. } if *id == Command::OpenAtFolder(0).id())));
+        assert!(items.iter().any(|m| matches!(m,
+            MenuItem::Item { id, default: true, .. } if *id == Command::Unlock(0).id())));
+
+        // A letter chosen on the command line stays checked as "drive";
+        // after a switch to the folder, drive means any free letter.
+        let mut list = list;
+        list.set_open_at(&s.b, OpenAt::Drive(Some('Q')));
+        list.save_to(s.dir.path()).unwrap();
+        app.refresh(&s.probe).unwrap();
+        let open_at = |s: &Setup| {
+            VaultList::load_from(s.dir.path())
+                .unwrap()
+                .get(&s.b)
+                .unwrap()
+                .open_at
+        };
+        app.command(Command::OpenAtDrive(1));
+        assert_eq!(open_at(&s), OpenAt::Drive(Some('Q')));
+        app.command(Command::OpenAtFolder(1));
+        assert_eq!(open_at(&s), OpenAt::Folder);
+        app.command(Command::OpenAtDrive(1));
+        assert_eq!(open_at(&s), OpenAt::Drive(None));
+
+        // Opening uses the choice.
+        let actions = app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        assert!(matches!(
+            &actions[..],
+            [Action::Open {
+                open_at: OpenAt::Folder,
+                ..
+            }]
+        ));
+
+        // Removing takes it off the list only.
+        app.open_finished(
+            &s.a,
+            Err(OpenError {
+                message: "x".into(),
+                wrong_password: false,
+            }),
+        );
+        assert!(app.command(Command::Remove(0)).is_empty());
+        assert_eq!(app.vaults().len(), 1);
+        assert_eq!(VaultList::load_from(s.dir.path()).unwrap().entries.len(), 1);
+    }
+
+    #[test]
+    fn adding_a_vault_checks_it_is_one() {
+        let s = setup();
+        let mut app = app(&s);
+        let actions = app.add_vault(&s.dir.path().join("nothing").to_string_lossy(), &s.probe);
+        assert!(
+            matches!(&actions[..], [Action::AskVaultPath { problem: Some(p) }] if p.contains("no Lockbox vault")),
+            "{actions:?}"
+        );
+        assert!(app.add_vault("  ", &s.probe).is_empty());
+    }
+
+    #[test]
+    fn the_menu_reflects_the_state() {
+        let s = setup();
+        let mut app = app(&s);
+        app.set_hotkey_problem(Some("Ctrl+Alt+L is taken by another program".into()));
+        let menu = app.menu();
+        let labels: Vec<String> = menu
+            .iter()
+            .filter_map(|m| match m {
+                MenuItem::Item { label, .. } | MenuItem::Submenu { label, .. } => {
+                    Some(label.clone())
+                }
+                MenuItem::Separator => None,
+            })
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Taxes: locked",
+                "Photos: locked",
+                "Unlock all...",
+                "Lock all",
+                "Add a vault...",
+                "Lock automatically",
+                "Exit"
+            ]
+        );
+        let lock_all = menu
+            .iter()
+            .find(|m| matches!(m, MenuItem::Item { id, .. } if *id == Command::LockAll.id()))
+            .unwrap();
+        assert!(matches!(lock_all, MenuItem::Item { enabled: false, .. }));
+        app.set_hotkey_problem(None);
+        let menu = app.menu();
+        assert!(
+            menu.iter().any(
+                |m| matches!(m, MenuItem::Item { label, .. } if label == "Lock all\tCtrl+Alt+L")
+            )
+        );
+
+        // No vaults: one line that says what to do.
+        let empty = tempfile::tempdir().unwrap();
+        let (app, _) = App::load(empty.path(), &s.probe);
+        assert!(matches!(
+            &app.menu()[0],
+            MenuItem::Item { enabled: false, .. }
+        ));
+    }
+}

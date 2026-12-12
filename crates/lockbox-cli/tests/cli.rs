@@ -454,13 +454,18 @@ fn the_vault_list_keeps_itself_and_can_be_edited() {
     let listed = stdout(&env.run(&["vaults", "list"], ""));
     let lines: Vec<&str> = listed.lines().collect();
     assert_eq!(lines.len(), 2, "{listed}");
-    assert!(lines[0].starts_with("One\tlocked\topens at: drive\t"), "{listed}");
+    assert!(
+        lines[0].starts_with("One\tlocked\topens at: drive\t"),
+        "{listed}"
+    );
     assert!(lines[1].starts_with("Two\tlocked\t"), "{listed}");
     // Only vault paths are kept, never the folder they were locked from.
     let text = fs::read_to_string(env.path("config").join("vaults.txt")).unwrap();
     assert!(text.contains("One.lockbox"), "{text}");
     assert!(
-        !text.lines().any(|l| l.trim_end() == format!("path={}", one.display())),
+        !text
+            .lines()
+            .any(|l| l.trim_end() == format!("path={}", one.display())),
         "{text}"
     );
 
@@ -469,7 +474,10 @@ fn the_vault_list_keeps_itself_and_can_be_edited() {
     ok(&env.run(&["vaults", "open-at", v2.to_str().unwrap(), "v:"], ""));
     let listed = stdout(&env.run(&["vaults", "list"], ""));
     assert!(listed.contains("One\tlocked\topens at: folder"), "{listed}");
-    assert!(listed.contains("Two\tlocked\topens at: drive V"), "{listed}");
+    assert!(
+        listed.contains("Two\tlocked\topens at: drive V"),
+        "{listed}"
+    );
     let msg = failed(&env.run(&["vaults", "open-at", v2.to_str().unwrap(), "moon"], ""));
     assert!(msg.contains("isn't `drive`"), "{msg}");
 

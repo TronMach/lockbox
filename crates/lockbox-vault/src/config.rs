@@ -179,7 +179,10 @@ impl VaultList {
                 bail!("line {} of the vault list has no '=': {line}", n + 1);
             };
             let Some((path, open_at)) = current.as_mut() else {
-                bail!("line {} of the vault list is outside a [vault] block", n + 1);
+                bail!(
+                    "line {} of the vault list is outside a [vault] block",
+                    n + 1
+                );
             };
             match key.trim().to_ascii_lowercase().as_str() {
                 "path" => *path = Some(PathBuf::from(value.trim())),
@@ -332,7 +335,11 @@ mod tests {
         assert_eq!(OpenAt::parse("folder").unwrap(), OpenAt::Folder);
         assert!(OpenAt::parse("drive 12").is_err());
         assert!(OpenAt::parse("somewhere").is_err());
-        for v in [OpenAt::Drive(None), OpenAt::Drive(Some('K')), OpenAt::Folder] {
+        for v in [
+            OpenAt::Drive(None),
+            OpenAt::Drive(Some('K')),
+            OpenAt::Folder,
+        ] {
             assert_eq!(OpenAt::parse(&v.as_setting()).unwrap(), v);
         }
         assert_eq!(OpenAt::default(), OpenAt::Drive(None));
@@ -344,7 +351,10 @@ mod tests {
         assert_eq!(display_name(Path::new("/a/Taxes.LOCKBOX")), "Taxes");
         assert_eq!(display_name(Path::new("/a/elsewhere")), "elsewhere");
         assert_eq!(display_name(Path::new("/a/.lockbox")), ".lockbox");
-        assert_eq!(display_name(Path::new("/a/r\u{e9}sum\u{e9}.lockbox")), "r\u{e9}sum\u{e9}");
+        assert_eq!(
+            display_name(Path::new("/a/r\u{e9}sum\u{e9}.lockbox")),
+            "r\u{e9}sum\u{e9}"
+        );
     }
 
     #[test]
@@ -390,7 +400,10 @@ mod tests {
         assert_eq!(list.entries.len(), 2);
         assert_eq!(list.entries[0].open_at, OpenAt::default());
         assert_eq!(list.entries[1].path, PathBuf::from("/x/Two.lockbox"));
-        assert!(VaultList::parse("[vault]\nopen=drive\n").is_err(), "no path");
+        assert!(
+            VaultList::parse("[vault]\nopen=drive\n").is_err(),
+            "no path"
+        );
         assert!(VaultList::parse("path=/x\n").is_err(), "outside a block");
         assert!(VaultList::parse("[vault]\npath=/x\nopen=moon\n").is_err());
         assert!(VaultList::parse("[vault]\njunk\n").is_err());
