@@ -11,6 +11,7 @@
 
 mod draft;
 pub mod fs;
+mod trace;
 #[cfg(windows)]
 mod win;
 #[cfg(windows)]
@@ -100,6 +101,13 @@ pub fn mount_and_wait(fs: VaultFs, at: MountAt, on_mounted: impl FnOnce(&str)) -
     {
         // Claim the vault first, so it can't be mounted twice.
         let signal = CloseSignal::create(&fs.vault_id())?;
+        // Now nothing else has it open: clear what a killed mount left.
+        let removed = fs.remove_stray_temporary_files();
+        if removed > 0 {
+            fs.report_problem(&format!(
+                "removed {removed} unsaved temporary file(s) left by an earlier crash"
+            ));
+        }
         let mount = Mount::new(fs, at)?;
         signal.catch_ctrl_c();
         on_mounted(mount.mount_point());

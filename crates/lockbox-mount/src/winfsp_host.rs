@@ -24,6 +24,7 @@ use winfsp::filesystem::ModificationDescriptor;
 
 use crate::MountAt;
 use crate::fs::{FileState, FsError, Node, VaultFs};
+use crate::trace::trace;
 use crate::win;
 
 const STATUS_END_OF_FILE: i32 = 0xC000_0011_u32 as i32;
@@ -127,6 +128,11 @@ pub struct LockboxFs {
 }
 
 impl LockboxFs {
+    /// A handle's file for the trace: its name and which open file it is.
+    fn who(h: &Handle) -> String {
+        format!("{:?} [{:p}]", h.state.node().name, Arc::as_ptr(&h.state))
+    }
+
     fn path(name: &U16CStr) -> String {
         name.to_string_lossy()
     }
@@ -144,6 +150,19 @@ impl LockboxFs {
                     self.security.len(),
                 );
             }
+        }
+    }
+
+    /// Tells Windows the entry's full name in the case the vault keeps,
+    /// whatever case the program typed. Without it Windows reports names
+    /// in upper case (a file's full path, change notifications).
+    fn set_stored_name(&self, file_name: &U16CStr, info: &mut OpenFileInfo) {
+        let Ok(stored) = self.fs.stored_path(&Self::path(file_name)) else {
+            return;
+        };
+        let wide: Vec<u16> = stored.encode_utf16().collect();
+        if wide.len() * 2 <= usize::from(info.normalized_name_size()) {
+            info.set_normalized_name(&wide, None);
         }
     }
 
@@ -197,7 +216,10 @@ impl FileSystemContext for LockboxFs {
             self.fs.close(&state);
             return Err(status(code));
         }
-        Ok(self.handle(state, file_info.as_mut()))
+        self.set_stored_name(file_name, file_info);
+        let handle = self.handle(state, file_info.as_mut());
+        trace!("open {}", Self::who(&handle));
+        Ok(handle)
     }
 
     fn create(
@@ -221,7 +243,10 @@ impl FileSystemContext for LockboxFs {
             .fs
             .create(&Self::path(file_name), kind)
             .map_err(to_fsp)?;
-        Ok(self.handle(state, file_info.as_mut()))
+        self.set_stored_name(file_name, file_info);
+        let handle = self.handle(state, file_info.as_mut());
+        trace!("create {}", Self::who(&handle));
+        Ok(handle)
     }
 
     fn overwrite(
@@ -233,12 +258,14 @@ impl FileSystemContext for LockboxFs {
         _extra_buffer: Option<&[u8]>,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
+        trace!("overwrite {}", Self::who(context));
         self.fs.set_size(&context.state, 0).map_err(to_fsp)?;
         fill_info(&context.state.node(), file_info);
         Ok(())
     }
 
     fn cleanup(&self, context: &Handle, _file_name: Option<&U16CStr>, flags: u32) {
+        trace!("cleanup {} flags {flags:#x}", Self::who(context));
         if flags & CLEANUP_DELETE != 0 {
             if let Err(e) = self.fs.delete(&context.state) {
                 self.fs.report_problem(&format!(
@@ -253,12 +280,14 @@ impl FileSystemContext for LockboxFs {
     }
 
     fn close(&self, context: Handle) {
+        trace!("close {}", Self::who(&context));
         self.fs.close(&context.state);
     }
 
     fn flush(&self, context: Option<&Handle>, file_info: &mut FileInfo) -> winfsp::Result<()> {
         match context {
             Some(handle) => {
+                trace!("flush {}", Self::who(handle));
                 self.fs.flush(&handle.state).map_err(to_fsp)?;
                 fill_info(&handle.state.node(), file_info);
             }
@@ -356,6 +385,12 @@ impl FileSystemContext for LockboxFs {
         file_info: &mut FileInfo,
     ) -> winfsp::Result<u32> {
         let at = (!write_to_eof).then_some(offset);
+        trace!(
+            "write {} at {at:?} {} bytes{}",
+            Self::who(context),
+            buffer.len(),
+            if constrained_io { " (paging)" } else { "" }
+        );
         let n = self
             .fs
             .write(&context.state, at, buffer, constrained_io)
@@ -371,6 +406,15 @@ impl FileSystemContext for LockboxFs {
         set_allocation_size: bool,
         file_info: &mut FileInfo,
     ) -> winfsp::Result<()> {
+        trace!(
+            "set size {} to {new_size}{}",
+            Self::who(context),
+            if set_allocation_size {
+                " (allocation)"
+            } else {
+                ""
+            }
+        );
         // Space isn't reserved ahead; a smaller allocation cuts the file.
         if !set_allocation_size || new_size < context.state.node().size {
             self.fs.set_size(&context.state, new_size).map_err(to_fsp)?;
@@ -419,13 +463,18 @@ impl FileSystemContext for LockboxFs {
         new_file_name: &U16CStr,
         replace_if_exists: bool,
     ) -> winfsp::Result<()> {
-        self.fs
-            .rename(
-                &context.state,
-                &Self::path(new_file_name),
-                replace_if_exists,
-            )
-            .map_err(to_fsp)
+        let result = self.fs.rename(
+            &context.state,
+            &Self::path(new_file_name),
+            replace_if_exists,
+        );
+        trace!(
+            "rename {} to {:?}: {:?}",
+            Self::who(context),
+            Self::path(new_file_name),
+            result.as_ref().map_err(|e| e.to_string())
+        );
+        result.map_err(to_fsp)
     }
 
     fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> winfsp::Result<()> {
@@ -480,10 +529,22 @@ impl Mount {
             }
             MountAt::Folder(path) => {
                 win::prepare_folder_mount_point(&path)?;
+                if mount_manager_trial() == Some("mkdir") {
+                    std::fs::create_dir(&path)?;
+                }
                 path.to_str()
                     .ok_or_else(|| anyhow!("the folder's path isn't valid Unicode"))?
                     .to_string()
             }
+        };
+        // A trial for milestone 7 (see docs/STATUS.md): with
+        // LOCKBOX_MOUNT_MANAGER set, mount through Windows' Mount Manager
+        // (WinFsp's "\\.\" form, which needs administrator rights), so
+        // programs that ask Windows for a file's full path get one.
+        let winfsp_point = if mount_manager_trial().is_some() {
+            format!("\\\\.\\{mount_point}")
+        } else {
+            mount_point.clone()
         };
 
         let id = fs.vault_id();
@@ -500,7 +561,12 @@ impl Mount {
             .case_preserved_names(true)
             .unicode_on_disk(true)
             .persistent_acls(true)
-            .post_cleanup_when_modified_only(true);
+            .post_cleanup_when_modified_only(true)
+            // Windows keeps what programs write in its cache and hands it
+            // over later; this makes it hand everything over before a
+            // closed file is saved, so a file is saved by the time the
+            // program's close returns (a kill right after can't lose it).
+            .flush_and_purge_on_cleanup(true);
 
         let fs = Arc::new(fs);
         let context = LockboxFs {
@@ -509,8 +575,8 @@ impl Mount {
         };
         let mut host = FileSystemHost::<LockboxFs, FineGuard>::new(params, context)
             .map_err(|e| anyhow!("WinFsp couldn't create the drive: {e}"))?;
-        host.mount(&mount_point)
-            .map_err(|e| anyhow!("WinFsp couldn't mount {mount_point}: {e}"))?;
+        host.mount(&winfsp_point)
+            .map_err(|e| anyhow!("WinFsp couldn't mount {winfsp_point}: {e}"))?;
         if let Err(e) = host.start() {
             host.unmount();
             bail!("WinFsp couldn't start serving {mount_point}: {e}");
@@ -526,6 +592,14 @@ impl Mount {
     pub fn mount_point(&self) -> &str {
         &self.mount_point
     }
+}
+
+/// The value of LOCKBOX_MOUNT_MANAGER, if set (a trial, not a setting).
+fn mount_manager_trial() -> Option<&'static str> {
+    static VALUE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    VALUE
+        .get_or_init(|| std::env::var("LOCKBOX_MOUNT_MANAGER").ok())
+        .as_deref()
 }
 
 impl Drop for Mount {

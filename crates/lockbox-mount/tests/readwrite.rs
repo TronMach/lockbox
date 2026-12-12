@@ -575,3 +575,86 @@ proptest! {
         prop_assert!(leftovers(&tv.root).is_empty());
     }
 }
+
+#[test]
+fn stray_temporary_files_are_removed_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let (fs, _) = common::open(&tv.root);
+    let top = fs.root().path.clone();
+    let deeper = fs
+        .lookup("sub/deeper/odd.bin")
+        .unwrap()
+        .path
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    // What a killed mount leaves: a draft beside its entry, and the
+    // temporary file of an interrupted create.
+    let entry = fs.lookup("big.bin").unwrap().path;
+    let draft = lockbox_vault::fsutil::with_suffix(&entry, ".0123456789abcdef.tmp");
+    fs::write(&draft, noise(1000, 5)).unwrap();
+    fs::write(deeper.join("abc.tmp"), b"half a create").unwrap();
+    assert_eq!(fs.remove_stray_temporary_files(), 2);
+    assert!(!draft.exists());
+    assert!(!deeper.join("abc.tmp").exists());
+    assert_eq!(fs.remove_stray_temporary_files(), 0);
+    drop(fs);
+    let (files, _) = contents(&tv.root);
+    assert_eq!(files, tv.files);
+    assert!(top.is_dir());
+}
+
+#[test]
+fn saving_a_file_of_many_chunks_keeps_every_byte() {
+    // Saving re-encrypts in rounds of 64 chunks on several threads; a file
+    // of 3 rounds with changes, a cut and a gap in different rounds checks
+    // the pieces land in order.
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let (fs, _) = common::open(&tv.root);
+    let mut model = noise(150 * CHUNK + 777, 31);
+    write_file(&fs, "many.bin", &model);
+
+    let state = fs.open_handle("many.bin").unwrap();
+    for (chunk, seed) in [(3usize, 1u64), (70, 2), (129, 3)] {
+        let at = chunk * CHUNK + 123;
+        let patch = noise(CHUNK + 10, seed);
+        fs.write(&state, Some(at as u64), &patch, false).unwrap();
+        model[at..at + patch.len()].copy_from_slice(&patch);
+    }
+    let cut = 100 * CHUNK + 5;
+    fs.set_size(&state, cut as u64).unwrap();
+    model.truncate(cut);
+    let far = 190 * CHUNK + 9;
+    fs.write(&state, Some(far as u64), b"end", false).unwrap();
+    model.resize(far, 0);
+    model.extend_from_slice(b"end");
+    fs.flush(&state).unwrap();
+    assert_eq!(read_handle(&fs, &state), model);
+    fs.close(&state);
+    drop(fs);
+
+    let (files, _) = contents(&tv.root);
+    assert_eq!(files["many.bin"], model);
+    assert!(leftovers(&tv.root).is_empty());
+}
+
+#[test]
+fn full_names_come_back_in_the_case_they_were_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let (fs, _) = common::open(&tv.root);
+    let made = fs.create("Sub/Deeper/New File.TXT", Kind::File).unwrap();
+    fs.close(&made);
+    assert_eq!(
+        fs.stored_path("SUB\\deeper\\new file.txt").unwrap(),
+        "\\sub\\deeper\\New File.TXT"
+    );
+    assert_eq!(fs.stored_path("").unwrap(), "\\");
+    assert_eq!(fs.stored_path("\\").unwrap(), "\\");
+    assert!(matches!(
+        fs.stored_path("sub\\missing"),
+        Err(FsError::NotFound)
+    ));
+}

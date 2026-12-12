@@ -127,7 +127,7 @@ The layouts are documented at the top of `header.rs`, `file.rs` and `names.rs`. 
   - **Create:** the long-name side file and the folder's storage folder first, the entry last (with `fsutil::write_atomic`). **Delete:** the entry, then its side file, then (for a folder, which must be empty) its storage folder. **Rename:** new side file, `fsutil::replace` onto the new name, then the old side file. A folder is never replaced, an open file is never replaced, a folder can't move into itself, and the top folder can't be deleted or renamed.
   - Names Windows refuses (`<>:"|?*`, control characters, trailing dot or space) are refused.
 - `lockbox-vault`'s `fsutil::replace(from, to)`: on Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`, retried for up to about 5 s while something (antivirus, the search indexer) holds the target; elsewhere `rename` plus flushing both folders. `write_atomic` now ends with it. The CLI's lock and extract still use `std::fs::rename`.
-- `winfsp_host.rs`: read-write volume. Files are `ARCHIVE | NOT_CONTENT_INDEXED`, folders `DIRECTORY | NOT_CONTENT_INDEXED`. Implements open (checks file vs folder), create, overwrite, cleanup (delete, or save), close, flush, read, write (append and paging writes), set file size, set basic info (only the modified time is kept), set delete, rename, volume info (the vault disk's real total and free space). Security changes and attributes are accepted and ignored. `file_info_timeout(1000)`, so Windows' cache manager doesn't hold data.
+- `winfsp_host.rs`: read-write volume. Files are `ARCHIVE | NOT_CONTENT_INDEXED`, folders `DIRECTORY | NOT_CONTENT_INDEXED`. Implements open (checks file vs folder), create, overwrite, cleanup (delete, or save), close, flush, read, write (append and paging writes), set file size, set basic info (only the modified time is kept), set delete, rename, volume info (the vault disk's real total and free space). Security changes and attributes are accepted and ignored. `file_info_timeout(1000)`, which also turns on Windows' cache manager for file data (milestone 6 made cleanup flush it; see there).
 - `lib.rs`: `MountAt::{Drive(Option<char>), Folder(PathBuf)}` replaces the drive argument of `Mount::new` and `mount_and_wait`. `remove_stale_mount_point(path)` removes a folder mount point left by a killed mount (a reparse point whose contents can't be read); a no-op elsewhere.
 - `win.rs`: `disk_space`, `remove_stale_mount_point`, `prepare_folder_mount_point` (removes a stale mount point or an empty plain folder; refuses anything else, suggesting `--drive`; the parent folder must exist).
 
@@ -151,18 +151,102 @@ Known limits:
 - If saving fails at the last close (disk full, the vault folder unreachable), the changes are dropped and reported on the console.
 - A folder's modified time set by a program is kept only while mounted; attributes, ACLs and alternate data streams are not kept (as in milestone 3).
 - A rename or delete that stops partway (crash) can leave a stray `.lbs.name` side file or an empty storage folder; `verify` notes them. The entry itself moves in one step, so nothing is lost.
-- Stray `.tmp` files from a killed mount aren't cleaned up yet (harmless; `verify` ignores them). Milestone 6 or 7 could remove them at mount time.
+- Stray `.tmp` files from a killed mount aren't cleaned up yet (harmless; `verify` ignores them). Done in milestone 6: removed at mount time.
 - Two handles opening one file share one draft; there's no locking between programs beyond what Windows' share modes give.
 
-## Next: milestone 6, heavy-load gate
+### Milestone 6: heavy-load gate, the parts CI can run (2026-12-11)
 
-Read plan.md section 6 (the whole section) and the milestone 6 line in section 5; milestone 5 above says where everything is. This milestone is about testing, not new features: it must pass before his real files go in.
+Everything in plan.md section 6 that a `windows-latest` machine can run is in a new CI job, **Heavy load (Windows)** (`.github/workflows/ci.yml`, about 20 minutes). Each step runs even if an earlier one failed, so one run shows every problem; the job keeps its logs as an artifact. The parts that need JohnMark's PC are a checklist in [load-test.md](load-test.md) (see "Next" below).
 
-- **What can run in CI** (`windows-latest`, WinFsp installed by choco): a script (PowerShell, in `tools/`) that locks a folder, unlocks it at its folder path with `lockbox unlock` in the background, then inside it runs `git clone` of a mid-sized public repo, `git status` / checkout / rebase loops, and `cargo build` of this repository's own copy (`git clone` of TronMach/lockbox into the vault). Then `lockbox lock`, `lockbox verify`, `lockbox unlock --extract`, and compare with the same steps in a plain folder. Keep it within the job's time (an extra job, not added to the test job).
-- **WinFsp's own test suites:** `winfsp-tests` and `fsbench` from the WinFsp release (check how they're distributed now; they may need the WinFsp source or the "Developer" install feature). Expect some tests to fail for features the mount doesn't keep (ACLs, alternate streams, attributes, short names): list which ones and why, and fix the rest.
-- **Random-operation exerciser on the real mount:** a Rust test or tool driving `std::fs` on the mounted folder and on a plain folder with the same random operations (including several handles at once and save-by-rename), comparing after each step.
-- **Kill loop:** repeat "write, kill the mount, verify, remount" many times with large files and many files, checking each file is its old or new version. Hard reset of a virtual machine is for JohnMark's PC; write the steps down (`docs/`) rather than automating it.
-- **OpenBook builds and tests inside a vault** (`dotnet build`, `tools/run-tests.ps1 -Filter ...`), the overnight soak with lock/unlock on a timer, and watching the Event Log and minidumps: these need his PC. Write a checklist (`docs/load-test.md`) he can run, and a script that does the loop.
-- Fix whatever the load finds (likely: slow saves of big files, programs that hold files open across saves, rename-over patterns from editors and git, sharing violations). The cleanup of stray `.tmp` files at mount time fits here.
+What the job runs, and the results on the last run:
 
-Milestone 7 (tray app and auto-lock) follows.
+| Step | What it does | Result |
+| --- | --- | --- |
+| Save cost by file size | `lockbox-mount/tests/save_cost.rs`: write and save 1, 16, 64 and 256 MiB files, then change one byte and save | Changing 1 byte saves in about 25-50 ms at 1 MiB, 0.25 s at 16 MiB, 1.0-1.1 s at 64 MiB and 3.5-4.4 s at 256 MiB (60-77 MB/s; one run was 3-4 times slower at 16 and 64 MiB, as CI's disk varies; the same 256 MiB save takes 0.67 s on a fast local disk) |
+| Path resolution on a folder mount | `winfsp.rs` prints whether `fs::canonicalize` works on a folder and a drive mount (recorded, not checked) | Fails on both with error 1005 (see "Full paths" below) |
+| Random-operation exerciser | `lockbox-mount/tests/exerciser.rs`: the same random `std::fs` operations on a plain NTFS folder and on a mounted vault (writes, appends, offset writes, cuts, renames, save-by-rename, deletes, folders, up to three handles kept open across steps), comparing after every step and the whole tree every few steps; 3 seeds x 3000 steps | Pass (about 1400-1500 of each 3000 operations fail on purpose, alike on both sides) |
+| Kill loop under load | `lockbox-cli/tests/load.rs`: four threads rewrite 120 small files and 3 files of 6-18 MiB (in place, or save-by-rename like editors), `lockbox` is killed at a random moment, then `verify`, unlock again, and every file must be its last saved version or the one being written; 12 rounds, then extract and check again | Pass (12 rounds), after the test fix in "Kill loop" below |
+| git and cargo inside a vault | `tools/load-test.ps1 -Drive V:`: the same work in a plain folder and in a vault on a drive letter: `git clone` (ripgrep), fsck, checkout and status loops over 6 tags, 8 commits and a rebase, `git gc`, then `git clone` of this repository, `cargo build -p lockbox-cli` and `cargo test -p lockbox-core`; the results (HEAD, index, status, every file and its length) must match; then `lockbox lock`, `verify`, `unlock --extract` and every byte compared | Pass. Extracted copy matched (2674 entries). Time in the vault vs plain: git clone 6.9x (9.6 s vs 1.4 s), checkout loops 2.0x, commits and rebase 2.4x, cargo build 1.2x, cargo test 0.9x |
+| The same at the vault's folder | `load-test.ps1` without `-Drive` (recorded, not checked) | Fails: `cargo build` can't map an object file (see "Folder mounts" below) |
+| Mount Manager trial | `tools/mount-manager-trial.ps1` (recorded, not checked) | See "Full paths" below |
+| WinFsp's own tests | `tools/winfsp-tests.ps1`: `winfsp-tests-x64.exe` from the WinFsp release, each test separately in a fresh folder of a vault on `L:` with a 5-minute limit; the names in `tools/winfsp-tests-exclusions.txt` are skipped | Pass: all 76 tests that run pass; 30 are skipped on purpose (attributes, security descriptors, reparse points, alternate streams, and `rename_mmap_test`, a known limit). `fsbench` isn't in the release archive, so it's skipped |
+
+Changes to the mount:
+
+- **Saves of big files are faster** (`draft.rs`): the chunks a save has to re-encrypt and the read-back check now run on up to 8 threads, 64 chunks at a time (`encrypt_batch`, `check_read_back`, `in_parallel`). Locally a 1-byte change to a 256 MiB file went from about 210 to about 400 MB/s. Still a whole new copy per save (see the known limits).
+- **Leftover `.tmp` files are removed at mount time** (`VaultFs::remove_stray_temporary_files`, reported on the console), once nothing else has the vault open.
+- **Cleanup flushes Windows' cache first** (`flush_and_purge_on_cleanup(true)` in `winfsp_host.rs`): with `file_info_timeout(1000)` Windows keeps data a program wrote in its cache and hands it over later; this makes it hand everything over before the closed file is saved, so a file is saved by the time the program's close returns.
+- **Names come back in the case they were made** (`set_normalized_name` with `VaultFs::stored_path`): Windows used to report full paths in upper case (`GetFinalPathNameByHandle`, `getfileinfo_name_test`, `dirnotify_test`). New test `full_names_come_back_in_the_case_they_were_made`.
+- `lockbox-vault`'s `check_encrypted(key, path)` reads a vault file to the end without hashing (the save's check used `hash_encrypted`).
+- **Trace for debugging:** `LOCKBOX_TRACE=<file>` makes the mount append each step (open, create, overwrite, write, set size, cleanup, close, flush, rename, save) with the time and thread; names only, no contents. Off by default (`crates/lockbox-mount/src/trace.rs`). The kill loop uses it and prints a file's steps when a check fails.
+- **Mount Manager trial switch:** `LOCKBOX_MOUNT_MANAGER=1` (or `mkdir`, which makes the folder first) mounts through Windows' Mount Manager (`\\.\X:` / `\\.\C:\path`). A trial only, not a setting; it needs administrator rights.
+- New test in `readwrite.rs`: `saving_a_file_of_many_chunks_keeps_every_byte` (150 chunks, changes at chunks 3, 70 and 129, a cut and a write past the end).
+
+Tools for his PC (all in `tools/`): `load-test.ps1` (above; `-Drive X:` or the folder), `soak.ps1` (the overnight loop: work, lock, verify, unlock, repeat, with Event Log and minidump checks), `lockbox-test-helpers.ps1` (shared), `winfsp-tests.ps1`, `mount-manager-trial.ps1`.
+
+#### Kill loop
+
+Two earlier CI runs each found one file holding its version from before an in-place write that had "returned success". The trace showed why: the mount was killed while it was saving that file at its close, and Windows still returned success for the close, because a close (cleanup) can't fail. So a program's close only means "saved" if the mount is still running when it returns. Nothing was torn or damaged (the old version stayed, as the atomic save promises), and a normal lock or unmount saves first; only a kill or crash in the middle of a save loses that last save. The test now counts only writes that returned before the kill as saved.
+
+#### Full paths (for milestone 7)
+
+Windows can't give the full path of a file in a vault unless it's mounted through Mount Manager: `GetFinalPathNameByHandle` fails with error 1005 on both drive letters and folders. What this affects: `fs::canonicalize` and `realpath` in Rust, Python, Node and .NET; cargo warns "could not canonicalize path" (and builds anyway); git failed once with "Invalid path '/Device...'" at a folder mount.
+
+The Mount Manager trial (`mount-manager-trial.ps1`, CI runs as administrator):
+
+| Way | Opened | Full path of a file | git clone (local) | git clone (public) |
+| --- | --- | --- | --- | --- |
+| drive | ok | fails (1005) | ok | ok |
+| drive, Mount Manager | ok | ok (`\\?\M:\seed.txt`) | ok | ok |
+| folder | ok | fails (1005) | ok | ok |
+| folder, Mount Manager | ok | ok | ok | ok |
+| folder made first, Mount Manager | fails: "Object Name already exists" | | | |
+
+Mount Manager fixes full paths, but WinFsp only uses it for an administrator, or when the machine setting `HKLM\SOFTWARE\WinFsp\MountUseMountmgrFromFSD` is 1 (WinFsp calls that "not recommended for general use"). Choosing between them is JohnMark's decision for milestone 7 (it changes his machine's settings). The folder must not exist beforehand.
+
+#### `cargo build` and error 1006: found and fixed (2026-12-12)
+
+`cargo build` in a vault failed at the same step every time: LLVM couldn't map an object file it had just written ("The volume for a file has been externally altered so that the opened file is no longer valid", error 1006). This was recorded here as a folder-mount problem, because a drive letter happened to pass. **Both were the same bug, and the mount point had nothing to do with it.**
+
+`fsutil::replace` calls `MoveFileExW` itself, for the `MOVEFILE_WRITE_THROUGH` that `std::fs::rename` doesn't ask for. A Win32 path argument stops at `MAX_PATH` (260) unless it's given in `\\?\` form, and `std::fs` converts long paths by itself while that call didn't. So the mount could create an entry and write a draft on paths `std::fs` was happy with, and then fail to rename the draft into place with `ERROR_PATH_NOT_FOUND` (3). The entry stayed the empty file `create` had written; the program saw a 0-byte file, and `CreateFileMapping` on a zero-length file answers error 1006. The mount said `changes to … couldn't be saved: The system cannot find the path specified`, but `load-test.ps1` threw away that message when the workload failed first (fixed).
+
+A stored path is the vault's own path, `d\<2>\<30>\`, and the encrypted name, which is longer than the name it stands for (about 1.6 times, in 8-character steps); a draft adds `.<16 hex>.tmp` on top. So there are three bands, and only the middle one lost data:
+
+| Encrypted name | What happened |
+| --- | --- |
+| short enough that the draft path fits | fine |
+| draft path past `MAX_PATH`, entry path not | **write succeeded, save lost the contents** |
+| entry path past `MAX_PATH` too | `create` failed, the program got an I/O error |
+| past `MAX_STORED_NAME_LEN` (220) | fine again: stored as a 56-character hash |
+
+That last row is why the tests missed it for so long: `common::long_name` is in it. Only names in between break, and in a build tree exactly one file was long enough — which is why it looked like a cargo-specific problem.
+
+The fix is `fsutil::wide_path`, which puts a fully-qualified path into `\\?\` form (and `\\?\UNC\…`) once it passes the old limit, and leaves anything that still needs resolving alone. `lockbox-mount`'s `win.rs` used its own non-converting copy for `GetDiskFreeSpaceExW` and `FindFirstFileW` (a mount point is a path someone typed, so it can be long too) and now calls the same one. Tests: `lockbox-vault/tests/fsutil.rs` (the raw calls, past `MAX_PATH`), `lockbox-mount/tests/long_names.rs` (names across the whole range in a deep vault, written and read back), and the exerciser now draws a middling name as well as a long one.
+
+Worth knowing when comparing runs: a difference of a couple of characters in the vault's own path moves the boundary, so two runs are only comparable if the vault root is the same length. A `-j 1` build looked like it passed for exactly that reason.
+
+Known limits, as found by this milestone:
+
+- **Big files:** every save writes a whole new encrypted copy and reads it back. About 4 s for a 256 MiB file on CI's disk. Fine for documents and source trees; slow for a database or a virtual machine disk that saves often. A later milestone could save only the changed chunks (needs a format with per-chunk versions).
+- A rename or delete onto a file that's open (including memory-mapped) is refused (`rename_mmap_test`); NTFS allows some of these. git and the editors tried here don't need it.
+- Attributes (read-only, hidden), security descriptors, alternate data streams and links (reparse points) aren't kept, as planned. git sees that links can't be made and writes them as plain files (`core.symlinks=false`); the load test clones with that setting on both sides.
+- A kill or crash during a save loses that save (the old version stays) even though the program's close returned success; see "Kill loop".
+- Full paths and folder mounts, above.
+
+## Next: milestone 7, tray app and auto-lock
+
+**First, the heavy-load steps on JohnMark's PC** ([load-test.md](load-test.md)). They need his PC after its restart (GiliSoft's driver removed and its 3 leftovers deleted), and must pass before real files go in (milestone 9). In order:
+
+1. Section 0: restart done, WinFsp 2.1, Rust and LLVM, Lockbox built on this branch, a test folder not excluded from antivirus.
+2. Section 1: `tools\load-test.ps1 -Drive V:` (passes in CI), then the same without `-Drive` (at the folder; expected to fail at `cargo build` as above).
+3. Section 2: the kill loop (50 rounds) and the exerciser (20000 random steps).
+4. Section 3: OpenBook's `dotnet build` and `tools\run-tests.ps1 -Filter ...` inside a vault, opened with `--drive` (.NET resolves full paths, so the folder mount may fail like cargo).
+5. Section 4: `tools\soak.ps1` overnight.
+6. Sections 5 and 6: optional hard reset in a Hyper-V machine; watch the Event Log and the minidump folder throughout.
+
+Report any failure with the script's output and, for the mount, a trace (`$env:LOCKBOX_TRACE = "C:\LockboxTest\trace.txt"` before `lockbox unlock`).
+
+**Then milestone 7** (plan.md section 4 "First version" and the milestone 7 line in section 5): the tray app (`crates/lockbox-tray`, a stub so far): password window, vault list, hotkey, lock on screen lock, sleep and idle. Decisions it needs from JohnMark first:
+
+- Mount Manager (full paths work; needs administrator rights or the machine setting above) or not.
+- Drive letter or folder by default, given the folder-mount build failure, until that's fixed.

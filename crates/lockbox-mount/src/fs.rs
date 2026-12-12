@@ -317,6 +317,46 @@ impl VaultFs {
         self.lock_vault().read_info()
     }
 
+    /// Removes the `*.tmp` files a killed mount (or an interrupted rename
+    /// or create) left in the vault's storage folders, and returns how many.
+    /// Readers already ignore them; this only stops them piling up. Call it
+    /// only while this view owns the vault (after the mount claimed it, and
+    /// before any file is opened), since an open file's unsaved changes are
+    /// a `*.tmp` too.
+    pub fn remove_stray_temporary_files(&self) -> usize {
+        let dirs = match self.lock_vault().all_storage_dirs() {
+            Ok(dirs) => dirs,
+            Err(e) => {
+                (self.report)(&format!(
+                    "couldn't look for leftover temporary files: {e:#}"
+                ));
+                return 0;
+            }
+        };
+        let mut removed = 0;
+        for dir in dirs {
+            let Ok(items) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for item in items.flatten() {
+                let is_tmp = item
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.ends_with(vault::TMP_SUFFIX));
+                if is_tmp && item.file_type().is_ok_and(|t| t.is_file()) {
+                    match fsutil::remove_file(&item.path()) {
+                        Ok(()) => removed += 1,
+                        Err(e) => (self.report)(&format!(
+                            "couldn't remove leftover {}: {e:#}",
+                            item.path().display()
+                        )),
+                    }
+                }
+            }
+        }
+        removed
+    }
+
     /// Passes a problem to the `report` callback.
     pub fn report_problem(&self, problem: &str) {
         (self.report)(problem);
@@ -485,6 +525,24 @@ impl VaultFs {
         OpenFile::open(vault.key(), &node.path)
     }
 
+    /// `path` with every name as the vault keeps it (the case it was
+    /// created with), from the top folder: `\Folder\File.txt`, or `\`.
+    /// Windows asks for this to report a file's full path.
+    pub fn stored_path(&self, path: &str) -> Result<String, FsError> {
+        let mut tree = self.lock_tree();
+        let parts = parts(path);
+        let mut out = String::new();
+        for i in 1..=parts.len() {
+            let node = self.lookup_in(&mut tree, &parts[..i])?;
+            out.push('\\');
+            out.push_str(&node.name);
+        }
+        if out.is_empty() {
+            out.push('\\');
+        }
+        Ok(out)
+    }
+
     /// Opens a handle on the entry at `path`. Every handle must be given
     /// back to [`VaultFs::close`].
     pub fn open_handle(&self, path: &str) -> Result<Arc<FileState>, FsError> {
@@ -602,8 +660,14 @@ impl VaultFs {
             return Ok(());
         };
         let vault = self.lock_vault();
-        let (size, modified) = draft.commit(vault.key(), &inner.node.path)?;
+        let result = draft.commit(vault.key(), &inner.node.path);
         drop(vault);
+        crate::trace::trace!(
+            "save {:?}: {:?}",
+            inner.node.name,
+            result.as_ref().map(|r| r.0).map_err(|e| e.to_string())
+        );
+        let (size, modified) = result?;
         inner.draft = None;
         inner.reader = None;
         inner.node.size = size;
@@ -1011,20 +1075,34 @@ impl OpenFile {
     }
 
     fn decrypt_chunk(&self, index: u64) -> Result<Zeroizing<Vec<u8>>, FsError> {
+        let (encrypted, last) = self.read_raw_chunk(index)?;
+        self.decrypt_raw_chunk(index, last, &encrypted)
+    }
+
+    /// Chunk `index` as stored (still encrypted), and whether it's the last.
+    pub(crate) fn read_raw_chunk(&self, index: u64) -> Result<(Vec<u8>, bool), FsError> {
         if index >= self.chunks {
             return Err(FsError::Damaged("read past the last chunk".into()));
         }
         let start = FILE_HEADER_LEN as u64 + index * ENCRYPTED_CHUNK_SIZE as u64;
         let len = (self.encrypted_len - start).min(ENCRYPTED_CHUNK_SIZE as u64) as usize;
         let mut encrypted = vec![0u8; len];
-        {
-            let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
-            file.seek(SeekFrom::Start(start))?;
-            file.read_exact(&mut encrypted)?;
-        }
-        let last = index + 1 == self.chunks;
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut encrypted)?;
+        Ok((encrypted, index + 1 == self.chunks))
+    }
+
+    /// Decrypts what [`OpenFile::read_raw_chunk`] gave. Needs no lock, so
+    /// several threads can decrypt chunks of one file at once.
+    pub(crate) fn decrypt_raw_chunk(
+        &self,
+        index: u64,
+        last: bool,
+        encrypted: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, FsError> {
         self.cipher
-            .decrypt_chunk(index, last, &encrypted)
+            .decrypt_chunk(index, last, encrypted)
             .map_err(|_| FsError::Damaged(format!("chunk {index} failed authentication")))
     }
 }

@@ -114,20 +114,92 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// How long a path can be before a Win32 call needs it in `\\?\` form.
+/// `MAX_PATH` is 260 counting the terminating null, and a folder needs room
+/// for a name inside it, so Windows' own limit for a folder is 248; using
+/// the smaller one keeps file and folder calls alike.
+#[cfg(windows)]
+const LEGACY_PATH_LIMIT: usize = 248;
+
+/// Which `\\?\` prefix a path needs.
+#[cfg(windows)]
+enum Verbatim {
+    /// `C:\…` becomes `\\?\C:\…`.
+    Disk,
+    /// `\\server\share\…` becomes `\\?\UNC\server\share\…`.
+    Unc,
+}
+
+/// Which prefix `path` needs, or `None` if it must be left alone: it isn't
+/// fully qualified, it has a `.` or `..` part (verbatim form stops
+/// resolving those), or it's already verbatim or a device path.
+#[cfg(windows)]
+fn verbatim_prefix(path: &Path) -> Option<Verbatim> {
+    use std::path::{Component, Prefix};
+
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return None;
+    };
+    if parts.next() != Some(Component::RootDir) {
+        return None;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return None;
+    }
+    match prefix.kind() {
+        Prefix::Disk(_) => Some(Verbatim::Disk),
+        Prefix::UNC(..) => Some(Verbatim::Unc),
+        _ => None,
+    }
+}
+
+/// A path as a null-terminated UTF-16 buffer for a Win32 call, in `\\?\`
+/// ("verbatim") form once it's too long for the old `MAX_PATH` limit.
+///
+/// Win32 path arguments stop at `MAX_PATH` unless the path is verbatim.
+/// `std::fs` converts them by itself, so everything that goes through it
+/// already handles long paths; a raw call that doesn't fails with
+/// `ERROR_PATH_NOT_FOUND` on a path `std::fs` has just written. A vault's
+/// stored path is the vault's own path, two folders and an encrypted name
+/// (longer than the name it stands for), and a draft adds a suffix on top,
+/// so it passes 260 characters on quite ordinary vaults.
+#[cfg(windows)]
+pub fn wide_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.len() < LEGACY_PATH_LIMIT {
+        wide.push(0);
+        return wide;
+    }
+    let mut out: Vec<u16> = match verbatim_prefix(path) {
+        Some(Verbatim::Disk) => r"\\?\".encode_utf16().collect(),
+        Some(Verbatim::Unc) => {
+            // One of the two leading separators makes way for the prefix.
+            wide.remove(0);
+            r"\\?\UNC".encode_utf16().collect()
+        }
+        None => {
+            wide.push(0);
+            return wide;
+        }
+    };
+    out.append(&mut wide);
+    out.push(0);
+    out
+}
+
 #[cfg(windows)]
 #[allow(unsafe_code)]
 fn move_file_write_through(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
     };
-    let wide = |p: &Path| -> Vec<u16> {
-        p.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    };
-    let (from, to) = (wide(from), wide(to));
+    let (from, to) = (wide_path(from), wide_path(to));
     // SAFETY: both paths are null-terminated UTF-16 buffers that outlive
     // the call.
     let ok = unsafe {

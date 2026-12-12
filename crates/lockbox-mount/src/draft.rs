@@ -289,13 +289,15 @@ impl Draft {
     pub fn commit(&mut self, key: &VaultKey, target: &Path) -> Result<(u64, SystemTime), FsError> {
         self.flush_dirty()?;
         let count = chunk_count(self.size);
-        for index in 0..count {
-            let want = chunk_len(index, self.size);
-            let last = index + 1 == count;
-            if self.stored.get(&index) != Some(&(want, last)) {
-                let plain = self.load(index)?;
-                self.store(index, &plain, last)?;
-            }
+        let todo: Vec<u64> = (0..count)
+            .filter(|&index| {
+                let want = chunk_len(index, self.size);
+                let last = index + 1 == count;
+                self.stored.get(&index) != Some(&(want, last))
+            })
+            .collect();
+        for batch in todo.chunks(BATCH_CHUNKS) {
+            self.encrypt_batch(batch, count)?;
         }
         self.file.set_len(encrypted_len(self.size))?;
         if let Some(t) = self.set_modified {
@@ -304,8 +306,8 @@ impl Draft {
         self.file.sync_all()?;
 
         // Never replace a good file with one that doesn't read back.
-        let (_, len) = lockbox_vault::vault::hash_encrypted(key, &self.tmp_path)
-            .map_err(|e| FsError::Damaged(format!("the new version doesn't read back: {e:#}")))?;
+        let len = check_read_back(key, &self.tmp_path)
+            .map_err(|e| FsError::Damaged(format!("the new version doesn't read back: {e}")))?;
         if len != self.size {
             return Err(FsError::Damaged(
                 "the new version has the wrong length".into(),
@@ -328,10 +330,157 @@ impl Draft {
         Ok((self.size, self.set_modified.unwrap_or(modified)))
     }
 
+    /// Brings the chunks in `batch` (ascending) into their final form:
+    /// reads them one by one, decrypts and encrypts them on several
+    /// threads at once, then writes them in order.
+    fn encrypt_batch(&mut self, batch: &[u64], count: u64) -> Result<(), FsError> {
+        // What each chunk starts from, read serially (one file handle).
+        enum From {
+            Draft(Vec<u8>, bool),
+            Source(Vec<u8>, bool, usize),
+            Zeros,
+        }
+        let mut inputs = Vec::with_capacity(batch.len());
+        for &index in batch {
+            let from = if let Some(&(len, last)) = self.stored.get(&index) {
+                let mut encrypted = vec![0u8; len + lockbox_core::file::CHUNK_OVERHEAD];
+                self.file.seek(SeekFrom::Start(slot(index)))?;
+                self.file.read_exact(&mut encrypted)?;
+                From::Draft(encrypted, last)
+            } else if index * CHUNK < self.source_len {
+                let len = (self.source_len - index * CHUNK).min(CHUNK) as usize;
+                let source = self
+                    .source
+                    .as_ref()
+                    .ok_or_else(|| FsError::Damaged("the saved version is gone".into()))?;
+                let (encrypted, last) = source.read_raw_chunk(index)?;
+                From::Source(encrypted, last, len)
+            } else {
+                From::Zeros
+            };
+            inputs.push((index, from));
+        }
+
+        let size = self.size;
+        let cipher = &self.cipher;
+        let source = self.source.as_ref();
+        let tmp_path = &self.tmp_path;
+        let work = |(index, from): &(u64, From)| -> Result<Vec<u8>, FsError> {
+            let index = *index;
+            let mut plain = match from {
+                From::Draft(encrypted, last) => {
+                    cipher.decrypt_chunk(index, *last, encrypted).map_err(|_| {
+                        FsError::Damaged(format!(
+                            "chunk {index} of the unsaved copy {} failed authentication",
+                            tmp_path.display()
+                        ))
+                    })?
+                }
+                From::Source(encrypted, last, len) => {
+                    let source = source
+                        .ok_or_else(|| FsError::Damaged("the saved version is gone".into()))?;
+                    let mut plain = source.decrypt_raw_chunk(index, *last, encrypted)?;
+                    if plain.len() < *len {
+                        return Err(FsError::Damaged(
+                            "the saved version is shorter than expected".into(),
+                        ));
+                    }
+                    plain.truncate(*len);
+                    plain
+                }
+                From::Zeros => Zeroizing::new(Vec::new()),
+            };
+            let want = chunk_len(index, size);
+            plain.truncate(want);
+            plain.resize(want, 0);
+            cipher
+                .encrypt_chunk(index, index + 1 == count, &plain)
+                .map_err(damaged)
+        };
+        let outputs = in_parallel(&inputs, work)?;
+
+        for ((index, _), encrypted) in inputs.iter().zip(outputs) {
+            self.file.seek(SeekFrom::Start(slot(*index)))?;
+            self.file.write_all(&encrypted)?;
+            self.stored
+                .insert(*index, (chunk_len(*index, size), *index + 1 == count));
+        }
+        Ok(())
+    }
+
     /// Throws the draft away.
     pub fn discard(self) {
         let Self { file, tmp_path, .. } = self;
         drop(file);
         let _ = std::fs::remove_file(tmp_path);
     }
+}
+
+/// Chunks re-encrypted or checked per round when saving: 4 MiB.
+const BATCH_CHUNKS: usize = 64;
+
+/// Runs `work` on every item on up to 8 threads, keeping the order of the
+/// results. The first error wins.
+fn in_parallel<T: Sync, R: Send>(
+    items: &[T],
+    work: impl Fn(&T) -> Result<R, FsError> + Sync,
+) -> Result<Vec<R>, FsError> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, 8)
+        .min(items.len().max(1));
+    if threads <= 1 {
+        return items.iter().map(&work).collect();
+    }
+    let per = items.len().div_ceil(threads);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = items
+            .chunks(per)
+            .map(|part| {
+                let work = &work;
+                scope.spawn(move || part.iter().map(work).collect::<Result<Vec<R>, FsError>>())
+            })
+            .collect();
+        let mut out = Vec::with_capacity(items.len());
+        for handle in handles {
+            let part = handle
+                .join()
+                .map_err(|_| FsError::Damaged("a thread saving the file stopped".into()))??;
+            out.extend(part);
+        }
+        Ok(out)
+    })
+}
+
+/// Reads the saved draft back from disk and decrypts every chunk, several
+/// at a time; returns its plain length. Same check as
+/// `lockbox_vault::vault::check_encrypted`, only spread over threads.
+fn check_read_back(key: &VaultKey, path: &Path) -> Result<u64, FsError> {
+    let mut file = File::open(path)?;
+    let encrypted = file.metadata()?.len();
+    let size = lockbox_core::file::plain_len(encrypted)
+        .ok_or_else(|| FsError::Damaged("it has an impossible length".into()))?;
+    let mut header = [0u8; FILE_HEADER_LEN];
+    file.read_exact(&mut header)?;
+    let header = FileHeader::from_bytes(&header).map_err(damaged)?;
+    let cipher = FileCipher::new(key, &header);
+    let count = chunk_count(size);
+    let mut index = 0;
+    while index < count {
+        let end = (index + BATCH_CHUNKS as u64).min(count);
+        let mut raw = Vec::with_capacity((end - index) as usize);
+        for i in index..end {
+            let mut buf = vec![0u8; chunk_len(i, size) + lockbox_core::file::CHUNK_OVERHEAD];
+            file.read_exact(&mut buf)?;
+            raw.push((i, buf));
+        }
+        in_parallel(&raw, |(i, buf)| {
+            cipher
+                .decrypt_chunk(*i, *i + 1 == count, buf)
+                .map(|_| ())
+                .map_err(|_| FsError::Damaged(format!("chunk {i} failed authentication")))
+        })?;
+        index = end;
+    }
+    Ok(size)
 }

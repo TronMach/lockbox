@@ -28,14 +28,18 @@ fn lock_verify_and_extract_give_back_the_same_folder() {
     assert!(!vault.join("journal").exists(), "no journal once finished");
 
     // Nothing plain shows in the vault: no names, no contents.
+    // Stored names are random-looking lower-case base32, so a short plain
+    // word like "sum" can turn up in one by chance (it did once in CI):
+    // look for longer parts, and for "sub" as a whole name.
     let (names, bytes) = all_names_and_bytes(&vault);
     for plain in [
         "hello",
-        "sub",
         "deeper",
         "empty",
         "long name",
-        "sum",
+        "two chunks",
+        "odd.bin",
+        "r\u{e9}sum",
         "Private",
     ] {
         assert!(
@@ -43,6 +47,10 @@ fn lock_verify_and_extract_give_back_the_same_folder() {
             "{plain:?} shows in the vault's names: {names:?}"
         );
     }
+    assert!(
+        names.iter().all(|n| n != "sub"),
+        "\"sub\" shows in the vault's names: {names:?}"
+    );
     let marker = b"secret marker";
     assert!(!bytes.windows(marker.len()).any(|w| w == marker));
     assert!(

@@ -237,6 +237,12 @@ fn a_folder_mount_replaces_stale_mount_points_only() {
         tv.files["hello.txt"]
     );
     fs::write(at.join("added.txt"), b"added").unwrap();
+    // Recorded, not checked: whether GetFinalPathNameByHandle (which cargo
+    // and some other tools use) works on a folder mount.
+    println!(
+        "canonicalize on the folder mount: {:?}",
+        fs::canonicalize(at.join("added.txt"))
+    );
     drop(mount);
     wait_until("the mount point to go away", || {
         !at.join("added.txt").exists()

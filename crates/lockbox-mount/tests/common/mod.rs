@@ -35,6 +35,14 @@ pub fn long_name() -> String {
     format!("{}.txt", "long name ".repeat(18))
 }
 
+/// A name in the band between the two safe ones: long enough that its
+/// stored path is long, short enough that its encrypted form is stored
+/// whole instead of shortened to a hash. That band is what used to be lost
+/// when a stored path passed `MAX_PATH` (see `tests/long_names.rs`).
+pub fn middling_name() -> String {
+    format!("{}.txt", "middling name ".repeat(6))
+}
+
 /// A vault on disk and what's in it.
 pub struct TestVault {
     pub root: PathBuf,
