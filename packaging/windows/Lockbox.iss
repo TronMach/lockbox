@@ -1,0 +1,229 @@
+; Lockbox for Windows. Built by tools/package.ps1, which builds the release programs and passes:
+;   /DAppVersion=0.1.0  /DBinDir=<folder with lockbox.exe and lockbox-tray.exe>
+;   /DWinFspMsi=<WinFsp's own installer, checked against its SHA-256>  /O<output folder>
+;
+; Installs for the person running it, without administrator rights, into %LOCALAPPDATA%\Programs\Lockbox.
+; WinFsp, which opens vaults as drives, installs for the whole computer, so when it's missing (or older than 2.1)
+; Setup runs WinFsp's own installer, which asks for an administrator once.
+; Two choices, both on by default: "Lock with Lockbox" and "Unlock with Lockbox" on folders' right-click menu
+; (`lockbox menu add`), and starting the tray at sign-in (HKCU Run value "Lockbox", the same one the tray's
+; "Start when I sign in" sets).
+; Uninstalling removes the programs, the menu and the Run value. WinFsp, the vaults, the vault list and the
+; settings in %APPDATA%\Lockbox stay.
+; Unattended: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART, with /TASKS="menu,startup" (or fewer) to choose.
+
+#ifndef AppVersion
+  #define AppVersion "0.1.0"
+#endif
+#ifndef BinDir
+  #error Pass /DBinDir=<folder with lockbox.exe and lockbox-tray.exe> (tools/package.ps1 does).
+#endif
+#ifndef WinFspMsi
+  #error Pass /DWinFspMsi=<path to WinFsp's .msi> (tools/package.ps1 does).
+#endif
+
+[Setup]
+; Never change the AppId: it's how a newer setup finds and updates an existing install.
+AppId={{6F0B2D47-3C1E-4F7A-9B2E-5D8C4A1E7B93}
+AppName=Lockbox
+AppVerName=Lockbox {#AppVersion}
+AppVersion={#AppVersion}
+AppPublisher=Lockbox
+AppComments=Locks folders into encrypted vaults.
+VersionInfoProductName=Lockbox
+VersionInfoVersion={#AppVersion}
+VersionInfoProductVersion={#AppVersion}
+DefaultDirName={autopf}\Lockbox
+DisableDirPage=yes
+DisableProgramGroupPage=yes
+PrivilegesRequired=lowest
+ArchitecturesAllowed=x64compatible
+ArchitecturesInstallIn64BitMode=x64compatible
+OutputBaseFilename=Lockbox-Setup-{#AppVersion}
+UninstallDisplayIcon={app}\lockbox-tray.exe
+Compression=lzma2/max
+SolidCompression=yes
+WizardStyle=modern
+; Open vaults are served by running lockbox.exe programs: closing them by force could lose what's being saved,
+; so Setup asks the person to lock their vaults first instead (PrepareToInstall).
+CloseApplications=no
+RestartApplications=no
+
+[Tasks]
+Name: "menu"; Description: "Add ""Lock with Lockbox"" and ""Unlock with Lockbox"" to folders' right-click menu"
+Name: "startup"; Description: "Start Lockbox when I sign in"
+
+[Files]
+Source: "{#BinDir}\lockbox.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\lockbox-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "{#WinFspMsi}"; DestName: "winfsp.msi"; Flags: dontcopy
+
+[Icons]
+Name: "{autoprograms}\Lockbox"; Filename: "{app}\lockbox-tray.exe"; WorkingDir: "{app}"; Comment: "Lockbox: unlock and lock your vaults"
+
+[Run]
+Filename: "{app}\lockbox-tray.exe"; Description: "Start Lockbox now"; Flags: nowait postinstall skipifsilent
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}"
+
+[Code]
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
+  RunName = 'Lockbox';
+  LockVerb = 'Software\Classes\Directory\shell\Lockbox.Lock';
+  UnlockVerb = 'Software\Classes\Directory\shell\Lockbox.Unlock';
+  TrayMutex = 'Local\LockboxTray';
+  // WinFsp 2.1, the version Lockbox's WinFsp bindings are built for.
+  WinFspMinimum = $00020001;
+
+var
+  WinFspRestart: Boolean;
+
+function WinFspDir(): String;
+begin
+  if not RegQueryStringValue(HKLM32, 'SOFTWARE\WinFsp', 'InstallDir', Result) then
+    Result := '';
+end;
+
+{ True when WinFsp 2.1 or later is installed. }
+function WinFspReady(): Boolean;
+var
+  Dir: String;
+  MS, LS: Cardinal;
+begin
+  Result := False;
+  Dir := WinFspDir();
+  if Dir = '' then
+    Exit;
+  if GetVersionNumbers(AddBackslash(Dir) + 'bin\winfsp-x64.dll', MS, LS) then
+    Result := MS >= WinFspMinimum;
+end;
+
+{ Asks `lockbox vaults list` (an earlier install's) whether any vault is open. }
+function AnyVaultOpen(): Boolean;
+var
+  Exe, OutFile: String;
+  Lines: TArrayOfString;
+  I, Code: Integer;
+begin
+  Result := False;
+  Exe := ExpandConstant('{app}\lockbox.exe');
+  if not FileExists(Exe) then
+    Exit;
+  OutFile := ExpandConstant('{tmp}\vaults.txt');
+  if not Exec(ExpandConstant('{cmd}'), '/C ""' + Exe + '" vaults list > "' + OutFile + '" 2>nul"', '',
+      SW_HIDE, ewWaitUntilTerminated, Code) then
+    Exit;
+  if not LoadStringsFromFile(OutFile, Lines) then
+    Exit;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if Pos(#9 + 'open' + #9, Lines[I]) > 0 then
+      Result := True;
+end;
+
+function OpenProblem(): String;
+begin
+  Result := '';
+  if CheckForMutexes(TrayMutex) then
+    Result := 'Lockbox is running. Lock your vaults, choose Exit on the shield''s menu in the notification area, ' +
+      'then run this again.'
+  else if AnyVaultOpen() then
+    Result := 'A vault is open. Lock it first (lockbox lock <vault>, or close the window it opened in), ' +
+      'then run this again.';
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  Result := OpenProblem();
+end;
+
+procedure InstallWinFsp();
+var
+  Msi, Params: String;
+  Code: Integer;
+begin
+  if WinFspReady() then begin
+    Log('WinFsp is already installed at ' + WinFspDir());
+    Exit;
+  end;
+  WizardForm.StatusLabel.Caption := 'Installing WinFsp, which opens vaults as drives...';
+  ExtractTemporaryFile('winfsp.msi');
+  Msi := ExpandConstant('{tmp}\winfsp.msi');
+  if WizardSilent() then
+    Params := '/qn'
+  else
+    Params := '/passive';
+  Params := '/i "' + Msi + '" ' + Params + ' /norestart /l*v "' + ExpandConstant('{tmp}\winfsp-install.log') + '"';
+  { WinFsp installs for the whole computer: its installer asks for an administrator. }
+  if not ShellExec('runas', 'msiexec.exe', Params, '', SW_SHOW, ewWaitUntilTerminated, Code) then
+    Log(Format('WinFsp''s installer didn''t start (error %d)', [Code]))
+  else
+    Log(Format('WinFsp''s installer finished with %d', [Code]));
+  if (Code = 3010) or (Code = 1641) then
+    WinFspRestart := True;
+  if not WinFspReady() then
+    SuppressibleMsgBox('Lockbox is installed, but WinFsp isn''t, so vaults can''t open yet.' + #13#10#13#10 +
+      'Run this setup again and allow WinFsp''s installer when Windows asks, or install WinFsp from winfsp.dev.',
+      mbError, MB_OK, IDOK);
+end;
+
+procedure SetMenu();
+var
+  Code: Integer;
+  Verb: String;
+begin
+  if WizardIsTaskSelected('menu') then
+    Verb := 'add'
+  else
+    Verb := 'remove';
+  if not Exec(ExpandConstant('{app}\lockbox.exe'), 'menu ' + Verb, '', SW_HIDE, ewWaitUntilTerminated, Code) or
+      (Code <> 0) then
+    Log(Format('lockbox menu %s failed (%d)', [Verb, Code]));
+end;
+
+procedure SetStartup();
+begin
+  if WizardIsTaskSelected('startup') then
+    RegWriteStringValue(HKCU, RunKey, RunName, '"' + ExpandConstant('{app}\lockbox-tray.exe') + '"')
+  else
+    RegDeleteValue(HKCU, RunKey, RunName);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then begin
+    SetMenu();
+    SetStartup();
+    InstallWinFsp();
+  end;
+end;
+
+function NeedRestart(): Boolean;
+begin
+  Result := WinFspRestart;
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  Problem: String;
+begin
+  Result := True;
+  if CheckForMutexes(TrayMutex) then
+    Problem := 'Lockbox is running. Lock your vaults, choose Exit on the shield''s menu in the notification area, ' +
+      'then uninstall again.';
+  if Problem <> '' then begin
+    SuppressibleMsgBox(Problem, mbError, MB_OK, IDOK);
+    Result := False;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then begin
+    RegDeleteKeyIncludingSubkeys(HKCU, LockVerb);
+    RegDeleteKeyIncludingSubkeys(HKCU, UnlockVerb);
+    RegDeleteValue(HKCU, RunKey, RunName);
+  end;
+end;
