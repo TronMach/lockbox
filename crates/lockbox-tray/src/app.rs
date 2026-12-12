@@ -73,6 +73,9 @@ pub enum Action {
     AskVaultPath { problem: Option<String> },
     /// Show a short notice from the tray icon.
     Notify { title: String, text: String },
+    /// Start the tray when the user signs in (`true`), or stop doing so;
+    /// then call [`App::start_at_sign_in_changed`].
+    SetStartAtSignIn(bool),
     /// Every vault is closed and the app was asked to exit.
     Quit,
 }
@@ -103,6 +106,7 @@ pub enum Command {
     ToggleScreenLock,
     ToggleSleep,
     SetIdle(u32),
+    ToggleStartAtSignIn,
     Exit,
 }
 
@@ -122,6 +126,7 @@ impl Command {
             Command::ToggleScreenLock => 4,
             Command::ToggleSleep => 5,
             Command::Exit => 6,
+            Command::ToggleStartAtSignIn => 7,
             Command::SetIdle(m) => IDLE_BASE + m,
             Command::Unlock(i) => v(i, 0),
             Command::Lock(i) => v(i, 1),
@@ -141,6 +146,7 @@ impl Command {
             4 => Command::ToggleScreenLock,
             5 => Command::ToggleSleep,
             6 => Command::Exit,
+            7 => Command::ToggleStartAtSignIn,
             id if (IDLE_BASE..IDLE_BASE + 24 * 60 + 1).contains(&id) => {
                 Command::SetIdle(id - IDLE_BASE)
             }
@@ -248,6 +254,9 @@ pub struct App {
     quitting: bool,
     /// Why the shortcut isn't working, if it isn't (shown in the menu).
     pub hotkey_problem: Option<String>,
+    /// Whether the tray starts when the user signs in; `None` hides the
+    /// menu line (not known, or not this system's business).
+    pub start_at_sign_in: Option<bool>,
 }
 
 impl App {
@@ -274,6 +283,7 @@ impl App {
             idle: IdleWatch::default(),
             quitting: false,
             hotkey_problem: None,
+            start_at_sign_in: None,
         };
         if let Err(e) = app.refresh(probe) {
             notices.push(notice("Lockbox's list of vaults", format!("{e:#}")));
@@ -488,6 +498,13 @@ impl App {
             label: "Lock automatically".to_string(),
             items: auto,
         });
+        if let Some(on) = self.start_at_sign_in {
+            items.push(check(
+                Command::ToggleStartAtSignIn,
+                "Start when I sign in",
+                on,
+            ));
+        }
         items.push(MenuItem::Separator);
         items.push(item(
             Command::Exit,
@@ -564,6 +581,10 @@ impl App {
                 self.settings.idle_minutes = m;
                 self.save_settings()
             }
+            Command::ToggleStartAtSignIn => match self.start_at_sign_in {
+                Some(on) => vec![Action::SetStartAtSignIn(!on)],
+                None => vec![],
+            },
             Command::Exit => {
                 self.quitting = true;
                 self.lock_all(Trigger::Exit)
@@ -795,6 +816,61 @@ impl App {
         vec![]
     }
 
+    /// "Unlock with Lockbox" on `path` (the right-click menu, or
+    /// `lockbox-tray --unlock`): asks for its password, adding it to the
+    /// list first if it isn't there. One that's already open is shown.
+    pub fn unlock_path(&mut self, path: &Path, probe: &dyn Probe) -> Vec<Action> {
+        let shown = path.display().to_string();
+        let root = match vault::resolve(path) {
+            Ok(root) => root,
+            Err(e) => return vec![notice(&format!("Can't unlock {shown}"), format!("{e:#}"))],
+        };
+        if self.index(&root).is_none()
+            && let Err(e) = self.edit_list(|list| list.add(&root))
+        {
+            return vec![notice("Couldn't change the list", format!("{e:#}"))];
+        }
+        if let Err(e) = self.refresh(probe) {
+            return vec![notice("Lockbox's list of vaults", format!("{e:#}"))];
+        }
+        let Some(i) = self.index(&root) else {
+            return vec![];
+        };
+        let name = self.vaults[i].entry.display_name();
+        match &self.vaults[i].state {
+            VaultState::Locked => self.command(Command::Unlock(i)),
+            VaultState::Open(Some(at)) => vec![Action::ShowFolder(at.clone())],
+            VaultState::Open(None) => vec![notice(
+                &format!("{name} is already open"),
+                "It was opened from the command line; its window or `lockbox vaults list` \
+                 shows where.",
+            )],
+            VaultState::Opening => vec![],
+            VaultState::Closing => vec![notice(
+                &format!("{name} is locking"),
+                "Try again once it has locked.",
+            )],
+            VaultState::Missing => vec![notice(
+                &format!("Can't unlock {name}"),
+                format!("{} isn't there any more.", root.display()),
+            )],
+        }
+    }
+
+    /// The Windows layer changed (or failed to change) whether the tray
+    /// starts at sign-in; `now` is what's true now.
+    pub fn start_at_sign_in_changed(
+        &mut self,
+        now: Option<bool>,
+        problem: Option<String>,
+    ) -> Vec<Action> {
+        self.start_at_sign_in = now;
+        match problem {
+            Some(p) => vec![notice("Couldn't change starting at sign-in", p)],
+            None => vec![],
+        }
+    }
+
     /// The settings changed the shortcut, or registering it failed.
     pub fn set_hotkey_problem(&mut self, problem: Option<String>) {
         self.hotkey_problem = problem;
@@ -905,6 +981,7 @@ mod tests {
             Command::SetIdle(0),
             Command::SetIdle(30),
             Command::SetIdle(1440),
+            Command::ToggleStartAtSignIn,
             Command::Exit,
         ];
         let mut ids = HashSet::new();
@@ -1318,5 +1395,100 @@ mod tests {
             &app.menu()[0],
             MenuItem::Item { enabled: false, .. }
         ));
+    }
+
+    /// A folder that looks like a vault to `vault::resolve`.
+    fn fake_vault(dir: &Path, name: &str) -> PathBuf {
+        let v = dir.join(name);
+        std::fs::create_dir_all(&v).unwrap();
+        std::fs::write(v.join(vault::HEADER_FILE), b"header").unwrap();
+        v
+    }
+
+    #[test]
+    fn unlock_from_the_right_click_menu_adds_asks_or_shows() {
+        let s = setup();
+        let a = fake_vault(s.dir.path(), "Taxes.lockbox");
+        assert_eq!(a, s.a);
+        let mut app = app(&s);
+
+        // A listed, locked vault: its password window, as from the menu.
+        let actions = app.unlock_path(&s.a, &s.probe);
+        assert!(
+            matches!(&actions[..], [Action::AskPassword { vaults, title, problem: None }]
+                if vaults == std::slice::from_ref(&s.a) && title == "Unlock Taxes"),
+            "{actions:?}"
+        );
+
+        // A vault that isn't listed yet is added first.
+        let new = fake_vault(s.dir.path(), "Letters.lockbox");
+        let actions = app.unlock_path(&new, &s.probe);
+        assert!(
+            matches!(&actions[..], [Action::AskPassword { title, .. }] if title == "Unlock Letters"),
+            "{actions:?}"
+        );
+        assert_eq!(app.vaults().len(), 3);
+        let listed = VaultList::load_from(s.dir.path()).unwrap();
+        assert!(listed.entries.iter().any(|e| e.path == new));
+        // Asking twice doesn't list it twice.
+        app.unlock_path(&new, &s.probe);
+        assert_eq!(VaultList::load_from(s.dir.path()).unwrap().entries.len(), 3);
+
+        // Open: shown rather than asked.
+        let actions = app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        assert_eq!(opens(&actions), std::slice::from_ref(&s.a));
+        assert!(app.unlock_path(&s.a, &s.probe).is_empty(), "still opening");
+        open_ok(&mut app, &s.a, "V:\\");
+        s.probe.mounted.borrow_mut().insert(s.a.clone());
+        let actions = app.unlock_path(&s.a, &s.probe);
+        assert!(
+            matches!(&actions[..], [Action::ShowFolder(at)] if at == "V:\\"),
+            "{actions:?}"
+        );
+
+        // Not a vault: a notice, and nothing is listed.
+        let plain = s.dir.path().join("Plain");
+        std::fs::create_dir(&plain).unwrap();
+        let actions = app.unlock_path(&plain, &s.probe);
+        assert!(
+            matches!(&actions[..], [Action::Notify { title, .. }] if title.starts_with("Can't unlock")),
+            "{actions:?}"
+        );
+        assert_eq!(VaultList::load_from(s.dir.path()).unwrap().entries.len(), 3);
+    }
+
+    #[test]
+    fn start_at_sign_in_shows_only_when_known_and_toggles() {
+        let s = setup();
+        let mut app = app(&s);
+        let has_line = |app: &App| {
+            app.menu().iter().find_map(|m| match m {
+                MenuItem::Item { id, checked, .. } if *id == Command::ToggleStartAtSignIn.id() => {
+                    Some(*checked)
+                }
+                _ => None,
+            })
+        };
+        assert_eq!(has_line(&app), None);
+        assert!(app.command(Command::ToggleStartAtSignIn).is_empty());
+
+        app.start_at_sign_in = Some(false);
+        assert_eq!(has_line(&app), Some(false));
+        let actions = app.command(Command::ToggleStartAtSignIn);
+        assert!(
+            matches!(&actions[..], [Action::SetStartAtSignIn(true)]),
+            "{actions:?}"
+        );
+        assert!(app.start_at_sign_in_changed(Some(true), None).is_empty());
+        assert_eq!(has_line(&app), Some(true));
+        let actions = app.command(Command::ToggleStartAtSignIn);
+        assert!(matches!(&actions[..], [Action::SetStartAtSignIn(false)]));
+
+        let actions = app.start_at_sign_in_changed(Some(true), Some("access denied".into()));
+        assert!(
+            matches!(&actions[..], [Action::Notify { text, .. }] if text == "access denied"),
+            "{actions:?}"
+        );
+        assert_eq!(has_line(&app), Some(true));
     }
 }
