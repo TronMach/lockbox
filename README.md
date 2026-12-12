@@ -2,7 +2,7 @@
 
 A Windows folder locker that encrypts each locked folder into a vault and shows it back at its original path only while it's unlocked. It runs in user mode (through [WinFsp](https://winfsp.dev/) once mounting lands), so a bug crashes Lockbox, not Windows.
 
-**Status:** milestone 1 of 9 (setup). Nothing here locks files yet. Where things stand and what comes next: [docs/STATUS.md](docs/STATUS.md). The full design: [docs/plan.md](docs/plan.md).
+**Status:** milestone 2 of 9 (crypto core) done. The encryption library is in place, but nothing here locks folders yet. Where things stand and what comes next: [docs/STATUS.md](docs/STATUS.md). The full design: [docs/plan.md](docs/plan.md).
 
 ## Layout
 
@@ -15,7 +15,7 @@ A Windows folder locker that encrypts each locked folder into a vault and shows 
 
 ## Building
 
-Needs a recent stable Rust (edition 2024).
+Needs stable Rust 1.88 or later (edition 2024).
 
 ```
 cargo build --workspace
@@ -32,6 +32,16 @@ cargo deny check advisories licenses bans sources
 ```
 
 CI runs all of this on `windows-latest` for every push and pull request.
+
+The readers of untrusted bytes in `lockbox-core` (vault header, file chunks, names) have fuzz targets. They need nightly Rust and [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz); CI runs each for a minute on Linux:
+
+```
+cargo install cargo-fuzz --locked
+cd crates/lockbox-core
+cargo +nightly fuzz run vault_header   # or file_chunks, file_tamper, names
+```
+
+The known-answer values in `crates/lockbox-core/src/kat.rs` come from an independent Python version of the format, `crates/lockbox-core/tests/kat/generate.py` (needs the `cryptography` package).
 
 ## Licence
 

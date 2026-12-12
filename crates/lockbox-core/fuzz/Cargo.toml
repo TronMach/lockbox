@@ -1,0 +1,50 @@
+[package]
+name = "lockbox-core-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Run with nightly: `cargo +nightly fuzz run <target>` from crates/lockbox-core.
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+lockbox-core = { path = ".." }
+
+# Its own workspace, so the main workspace's stable builds and
+# `cargo deny` don't see it.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "vault_header"
+path = "fuzz_targets/vault_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "file_chunks"
+path = "fuzz_targets/file_chunks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "names"
+path = "fuzz_targets/names.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "file_tamper"
+path = "fuzz_targets/file_tamper.rs"
+test = false
+doc = false
+bench = false
