@@ -204,9 +204,26 @@ The Mount Manager trial (`mount-manager-trial.ps1`, CI runs as administrator):
 
 Mount Manager fixes full paths, but WinFsp only uses it for an administrator, or when the machine setting `HKLM\SOFTWARE\WinFsp\MountUseMountmgrFromFSD` is 1 (WinFsp calls that "not recommended for general use"). Choosing between them is JohnMark's decision for milestone 7 (it changes his machine's settings). The folder must not exist beforehand.
 
-#### Folder mounts (for milestone 7)
+#### `cargo build` and error 1006: found and fixed (2026-12-12)
 
-At a folder mount, `cargo build` fails every time at the same step: LLVM can't map an object file it just wrote ("The volume for a file has been externally altered so that the opened file is no longer valid", error 1006). On a drive letter the same build passes. Not explained yet; likely tied to how Windows resolves a folder mount (the same full-path problem), so try it with Mount Manager first. Until it's fixed, builds inside a vault should use `lockbox unlock --drive`.
+`cargo build` in a vault failed at the same step every time: LLVM couldn't map an object file it had just written ("The volume for a file has been externally altered so that the opened file is no longer valid", error 1006). This was recorded here as a folder-mount problem, because a drive letter happened to pass. **Both were the same bug, and the mount point had nothing to do with it.**
+
+`fsutil::replace` calls `MoveFileExW` itself, for the `MOVEFILE_WRITE_THROUGH` that `std::fs::rename` doesn't ask for. A Win32 path argument stops at `MAX_PATH` (260) unless it's given in `\\?\` form, and `std::fs` converts long paths by itself while that call didn't. So the mount could create an entry and write a draft on paths `std::fs` was happy with, and then fail to rename the draft into place with `ERROR_PATH_NOT_FOUND` (3). The entry stayed the empty file `create` had written; the program saw a 0-byte file, and `CreateFileMapping` on a zero-length file answers error 1006. The mount said `changes to … couldn't be saved: The system cannot find the path specified`, but `load-test.ps1` threw away that message when the workload failed first (fixed).
+
+A stored path is the vault's own path, `d\<2>\<30>\`, and the encrypted name, which is longer than the name it stands for (about 1.6 times, in 8-character steps); a draft adds `.<16 hex>.tmp` on top. So there are three bands, and only the middle one lost data:
+
+| Encrypted name | What happened |
+| --- | --- |
+| short enough that the draft path fits | fine |
+| draft path past `MAX_PATH`, entry path not | **write succeeded, save lost the contents** |
+| entry path past `MAX_PATH` too | `create` failed, the program got an I/O error |
+| past `MAX_STORED_NAME_LEN` (220) | fine again: stored as a 56-character hash |
+
+That last row is why the tests missed it for so long: `common::long_name` is in it. Only names in between break, and in a build tree exactly one file was long enough — which is why it looked like a cargo-specific problem.
+
+The fix is `fsutil::wide_path`, which puts a fully-qualified path into `\\?\` form (and `\\?\UNC\…`) once it passes the old limit, and leaves anything that still needs resolving alone. `lockbox-mount`'s `win.rs` used its own non-converting copy for `GetDiskFreeSpaceExW` and `FindFirstFileW` (a mount point is a path someone typed, so it can be long too) and now calls the same one. Tests: `lockbox-vault/tests/fsutil.rs` (the raw calls, past `MAX_PATH`), `lockbox-mount/tests/long_names.rs` (names across the whole range in a deep vault, written and read back), and the exerciser now draws a middling name as well as a long one.
+
+Worth knowing when comparing runs: a difference of a couple of characters in the vault's own path moves the boundary, so two runs are only comparable if the vault root is the same length. A `-j 1` build looked like it passed for exactly that reason.
 
 Known limits, as found by this milestone:
 

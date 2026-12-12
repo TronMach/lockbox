@@ -42,9 +42,12 @@ a plain folder, then lock, verify, extract and compare every byte.
 Pass: it ends with "Load test passed." Keep the timing table it prints.
 
 Then the same at the vault's own folder (no `-Drive`, and a new `-Work`
-folder). In CI this fails at `cargo build` ("externally altered", error
-1006; see STATUS.md, milestone 6). Write down whether it fails the same way
-here; it isn't part of the pass bar yet.
+folder). This used to fail at `cargo build` ("externally altered", error
+1006), which was put down to folder mounts; it was really a `MAX_PATH`
+limit in `fsutil::replace`, fixed 2026-12-12 (see STATUS.md, milestone 6),
+so both ways should now pass. If error 1006 comes back, it means a stored
+path got past the limit again: say what the vault's own path was, since its
+length decides where the boundary falls.
 
     pwsh tools\load-test.ps1 -Lockbox target\release\lockbox.exe -Work C:\LockboxTest\load-folder -Source C:\src\lockbox
 

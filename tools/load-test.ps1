@@ -195,7 +195,17 @@ try {
     if ($stderr.Trim()) { Write-Host "lockbox unlock said:`n$stderr" }
 } finally {
     if (-not $closed) {
-        try { $null = Close-LockboxVault -Exe $Lockbox -Vault $vault -Unlocked $open -TimeoutSeconds 60 }
+        # Close it anyway and say what the mount reported: when the workload
+        # fails, the mount's own complaint is usually the cause (a file it
+        # couldn't save), and it would otherwise be thrown away with it.
+        try {
+            $late = Close-LockboxVault -Exe $Lockbox -Vault $vault -Unlocked $open -TimeoutSeconds 60
+            $lateProblems = Find-MountProblems $late
+            if ($lateProblems) {
+                Write-Host "the mount reported problems before the failure above:"
+                $lateProblems | ForEach-Object { Write-Host "  $_" }
+            }
+        }
         catch { Write-Host "closing after a failure: $_"; if (-not $open.Process.HasExited) { $open.Process.Kill() } }
     }
 }

@@ -713,6 +713,7 @@ dependencies = [
  "anyhow",
  "lockbox-core",
  "sha2",
+ "tempfile",
  "windows-sys",
  "zeroize",
 ]

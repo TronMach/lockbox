@@ -8,7 +8,6 @@
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -195,12 +194,11 @@ pub fn drive_in_use(letter: char) -> bool {
     used & (1 << (letter as u32 - 'A' as u32)) != 0
 }
 
-/// A path as a null-terminated UTF-16 buffer.
+/// A path as a null-terminated UTF-16 buffer, in `\\?\` form when it's too
+/// long for `MAX_PATH`. A mount point is a path someone typed, so it can be
+/// longer than the old limit; `fsutil` holds the one conversion.
 fn wide_path(path: &Path) -> Vec<u16> {
-    path.as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect()
+    lockbox_vault::fsutil::wide_path(path)
 }
 
 /// Total and free bytes on the disk holding `path`.

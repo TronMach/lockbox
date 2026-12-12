@@ -66,7 +66,9 @@ impl Rng {
 }
 
 const CHUNK: u64 = common::CHUNK as u64;
-/// File names, including two that differ only in case and a long one.
+/// File names, including two that differ only in case, a long one (stored
+/// shortened) and a middling one (stored whole, so its stored path is the
+/// longest of any of these).
 const FILE_NAMES: &[&str] = &[
     "a.txt",
     "B.bin",
@@ -75,15 +77,16 @@ const FILE_NAMES: &[&str] = &[
     "\u{dc}n\u{ef}.txt",
     "notes.md",
     "LONG",
+    "MIDDLING",
 ];
 const DIR_NAMES: &[&str] = &["", "", "dir1", "dir2", "dir1/inner"];
 const HANDLES: usize = 3;
 
 fn file_name(name: &str) -> String {
-    if name == "LONG" {
-        common::long_name()
-    } else {
-        name.to_string()
+    match name {
+        "LONG" => common::long_name(),
+        "MIDDLING" => common::middling_name(),
+        _ => name.to_string(),
     }
 }
 
