@@ -187,11 +187,13 @@ impl Opener {
     }
 }
 
-/// The error `lockbox` reported: its last `lockbox: ...` line.
+/// The error `lockbox` reported: its last `lockbox: ...` message. The
+/// password prompt (`Password: `) has no line break after it, so the first
+/// message can share its line.
 pub fn error_from_log(text: &str) -> Option<String> {
     text.lines()
         .rev()
-        .find_map(|l| l.trim().strip_prefix("lockbox: "))
+        .find_map(|l| l.find("lockbox: ").map(|at| &l[at + "lockbox: ".len()..]))
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
@@ -208,10 +210,13 @@ mod tests {
 
     #[test]
     fn errors_come_from_the_last_lockbox_line() {
-        let log = "Password: lockbox: warning: something\nmore\nlockbox: wrong password (or the vault header is damaged)\n";
+        // As `lockbox unlock` writes it: the prompt, then the error.
+        let log = "Password: lockbox: wrong password (or the vault header is damaged)\n";
         let e = OpenError::new(error_from_log(log).unwrap());
         assert!(e.wrong_password);
         assert_eq!(e.message, "wrong password (or the vault header is damaged)");
+        let log = "Password: lockbox: a warning\nmore\nlockbox: the last one\n";
+        assert_eq!(error_from_log(log).unwrap(), "the last one");
         assert_eq!(error_from_log("Password: \n"), None);
         assert!(!OpenError::new("this vault is already open").wrong_password);
     }
