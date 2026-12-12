@@ -119,7 +119,11 @@ fn state(s: &Snapshot) -> &VaultState {
 
 fn wait_open(tray: &Handle) -> String {
     let s = tray
-        .wait_for(WAIT, |s| matches!(state(s), VaultState::Open(_)))
+        // The list may still be empty (a vault handed over by the
+        // right-click menu is added first).
+        .wait_for(WAIT, |s| {
+            matches!(s.vaults.first(), Some((_, VaultState::Open(_))))
+        })
         .unwrap_or_else(|| panic!("the vault didn't open: {:?}", tray.snapshot()));
     match state(&s) {
         VaultState::Open(Some(at)) => at.clone(),

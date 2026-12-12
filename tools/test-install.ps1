@@ -61,7 +61,9 @@ function Get-WinFspVersion {
     if (-not $dir) { return $null }
     $dll = Join-Path $dir 'bin\winfsp-x64.dll'
     if (-not (Test-Path $dll)) { return $null }
-    [version](Get-Item $dll).VersionInfo.FileVersion.Split(' ')[0]
+    # FileVersion reads like "2.2.26323.ada6de1"; the numeric parts are separate.
+    $v = (Get-Item $dll).VersionInfo
+    [version]::new($v.FileMajorPart, $v.FileMinorPart, $v.FileBuildPart, $v.FilePrivatePart)
 }
 
 Add-Type -Namespace LockboxTest -Name Win -MemberDefinition @'
