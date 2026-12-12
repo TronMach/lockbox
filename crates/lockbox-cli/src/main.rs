@@ -2,8 +2,9 @@
 //!
 //! - `lockbox lock <folder>` encrypts a folder into a vault (by default
 //!   `<folder>.lockbox` beside it) and removes the plain folder.
-//! - `lockbox unlock <vault>` opens it as a read-only drive until
-//!   `lockbox lock` (or Ctrl+C) closes it; `lockbox unlock --extract <vault>`
+//! - `lockbox unlock <vault>` opens it, where the folder was or on a drive
+//!   letter, for reading and changing until `lockbox lock` (or Ctrl+C)
+//!   closes it; `lockbox unlock --extract <vault>`
 //!   decrypts it back into a folder and removes the vault.
 //! - `lockbox passwd`, `lockbox recover` and `lockbox verify` change the
 //!   password, reset it with the recovery key, and check every chunk.
@@ -62,18 +63,18 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         recovery_key_out: Option<PathBuf>,
     },
-    /// Open a vault as a read-only drive (needs WinFsp), or with --extract,
-    /// decrypt it back into a normal folder.
+    /// Open a vault where its folder was, or on a drive letter (needs
+    /// WinFsp), or with --extract, decrypt it back into a normal folder.
     ///
     /// Without --extract, the vault stays open until `lockbox lock` on it,
-    /// or Ctrl+C here.
+    /// or Ctrl+C here. Changes made to its files are saved into the vault.
     Unlock {
         /// The vault, or the folder it was locked from.
         vault: PathBuf,
         /// Decrypt the files back into a normal folder and remove the vault.
         #[arg(long)]
         extract: bool,
-        /// The drive letter to open the vault on (default: the highest free one).
+        /// Open the vault on this drive letter instead of where its folder was.
         #[arg(long, value_name = "LETTER", value_parser = open::parse_drive, conflicts_with = "extract")]
         drive: Option<char>,
         /// Where to put the files (default: the folder it was locked from).

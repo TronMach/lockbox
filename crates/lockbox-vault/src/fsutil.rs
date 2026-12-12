@@ -72,11 +72,74 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     file.sync_all()?;
     drop(file);
     crash_point();
-    fs::rename(&tmp, path).with_context(|| format!("can't write {}", path.display()))?;
-    if let Some(parent) = path.parent() {
-        sync_dir(parent)?;
-    }
+    replace(&tmp, path).with_context(|| format!("can't write {}", path.display()))?;
     crash_point();
+    Ok(())
+}
+
+/// Renames `from` to `to`, replacing `to` if it exists, and makes the
+/// rename durable before returning.
+///
+/// On Windows this is `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING` and
+/// `MOVEFILE_WRITE_THROUGH`, retried for a moment if another program (an
+/// antivirus scanner, the search indexer) briefly holds either file. Both
+/// files must be on the same volume. Elsewhere it's a rename and a flush of
+/// the folders.
+pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut tries = 0;
+        loop {
+            match move_file_write_through(from, to) {
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && tries < 20 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(25 * tries));
+                }
+                other => return other,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(from, to)?;
+        if let Some(parent) = to.parent() {
+            sync_dir(parent)?;
+        }
+        if let Some(parent) = from.parent()
+            && to.parent() != Some(parent)
+        {
+            sync_dir(parent)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn move_file_write_through(from: &Path, to: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
+    };
+    let wide = |p: &Path| -> Vec<u16> {
+        p.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+    let (from, to) = (wide(from), wide(to));
+    // SAFETY: both paths are null-terminated UTF-16 buffers that outlive
+    // the call.
+    let ok = unsafe {
+        MoveFileExW(
+            from.as_ptr(),
+            to.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
     Ok(())
 }
 

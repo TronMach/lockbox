@@ -128,20 +128,33 @@ pub fn check(vault: &mut Vault) -> Result<Report> {
     }
 
     let mut unreached = 0;
+    let mut unreached_empty = 0;
     let mut temporary = 0;
     for dir in vault.all_storage_dirs()? {
-        if !reached.contains(&dir) {
-            unreached += 1;
-        }
+        let mut entries = 0;
         for item in fs::read_dir(&dir)? {
-            if item?
-                .file_name()
-                .to_string_lossy()
-                .ends_with(vault::TMP_SUFFIX)
-            {
+            let name = item?.file_name().to_string_lossy().into_owned();
+            if name.ends_with(vault::TMP_SUFFIX) {
                 temporary += 1;
+            } else if !name.ends_with(vault::LONG_NAME_SUFFIX) {
+                entries += 1;
             }
         }
+        if !reached.contains(&dir) {
+            // A folder deleted (or created) when the PC stopped, between
+            // its entry and its empty storage folder, loses nothing.
+            if entries == 0 {
+                unreached_empty += 1;
+            } else {
+                unreached += 1;
+            }
+        }
+    }
+    if unreached_empty > 0 {
+        report.notes.push(format!(
+            "{unreached_empty} empty vault folders aren't used by any folder (left by an \
+             interrupted delete or create; harmless)"
+        ));
     }
     if unreached > 0 {
         report.problems.push(format!(

@@ -12,6 +12,7 @@ publish.workspace = true
 lockbox-core = { path = "../lockbox-core" }
 lockbox-vault = { path = "../lockbox-vault" }
 anyhow = "1"
+getrandom = "0.4"
 zeroize = "1.9"
 
 [target.'cfg(windows)'.dependencies]

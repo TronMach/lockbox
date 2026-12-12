@@ -1,13 +1,15 @@
-//! `lockbox unlock <vault>` as a drive and `lockbox lock` closing it, end
-//! to end through the binary (Windows with WinFsp only).
+//! `lockbox unlock <vault>` opening the vault where its folder was (or on a
+//! drive letter) for editing, and `lockbox lock` closing it, end to end
+//! through the binary (Windows with WinFsp only).
 //!
 //! Skipped without WinFsp unless `LOCKBOX_REQUIRE_WINFSP` is set (CI sets it).
 #![cfg(windows)]
 
 mod common;
 
+use std::fs;
 use std::io::{BufRead, BufReader, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::*;
@@ -24,21 +26,15 @@ fn winfsp_available() -> bool {
     false
 }
 
-#[test]
-fn unlock_opens_a_drive_and_lock_closes_it() {
-    if !winfsp_available() {
-        return;
-    }
-    let env = Env::new();
-    let folder = env.path("Private");
-    make_tree(&folder);
-    let expected = snapshot(&folder);
-    ok(&env.lock(&folder, "key.txt"));
-    let vault = env.path("Private.lockbox");
-    let v = vault.to_str().unwrap().to_string();
-    let f = folder.to_str().unwrap().to_string();
-
-    let mut child = env.command().args(["unlock", &v]).spawn().unwrap();
+/// Starts `lockbox unlock` with `extra` arguments and waits until it prints
+/// where the vault opened.
+fn unlock(env: &Env, vault: &str, extra: &[&str]) -> (std::process::Child, PathBuf) {
+    let mut child = env
+        .command()
+        .args(["unlock", vault])
+        .args(extra)
+        .spawn()
+        .unwrap();
     child
         .stdin
         .take()
@@ -55,70 +51,149 @@ fn unlock_opens_a_drive_and_lock_closes_it() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let drive = PathBuf::from(line.trim());
-    assert!(drive.to_string_lossy().ends_with(":\\"), "{line:?}");
+    (child, PathBuf::from(line.trim()))
+}
 
-    // The drive shows exactly the folder that was locked.
-    assert_eq!(snapshot(&drive), expected);
-    assert!(std::fs::write(drive.join("new.txt"), b"x").is_err());
-
-    // While it's open: no second mount, no extract.
-    let msg = failed(&env.run(&["unlock", &v], &format!("{PASSWORD}\n")));
-    assert!(msg.contains("already open"), "{msg}");
-    let msg = failed(&env.run(&["unlock", "--extract", &v], &format!("{PASSWORD}\n")));
-    assert!(msg.contains("open as a drive"), "{msg}");
-
-    // `lockbox lock` on the original folder's path closes it.
-    let out = env.run(&["lock", &f], "");
-    ok(&out);
-    assert!(String::from_utf8_lossy(&out.stderr).contains("closed"));
+fn wait_for_exit(child: &mut std::process::Child) -> std::process::ExitStatus {
     let start = Instant::now();
-    let status = loop {
+    loop {
         if let Some(status) = child.try_wait().unwrap() {
-            break status;
+            return status;
         }
         assert!(
             start.elapsed() < Duration::from_secs(30),
             "unlock didn't exit"
         );
         std::thread::sleep(Duration::from_millis(100));
-    };
-    assert!(status.success());
+    }
+}
+
+fn wait_until_gone(path: &Path) {
     let start = Instant::now();
-    while drive.exists() {
+    while path.exists() {
         assert!(
             start.elapsed() < Duration::from_secs(20),
-            "the drive is still there"
+            "{} is still there",
+            path.display()
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+#[test]
+fn unlock_opens_the_folder_for_editing_and_lock_closes_it() {
+    if !winfsp_available() {
+        return;
+    }
+    let env = Env::new();
+    let folder = env.path("Private");
+    make_tree(&folder);
+    let expected = snapshot(&folder);
+    ok(&env.lock(&folder, "key.txt"));
+    assert!(!folder.exists());
+    let vault = env.path("Private.lockbox");
+    let v = vault.to_str().unwrap().to_string();
+    let f = folder.to_str().unwrap().to_string();
+
+    // It opens where the folder was, showing exactly what was locked.
+    let (mut child, shown) = unlock(&env, &v, &[]);
+    assert_eq!(shown, folder);
+    assert_eq!(snapshot(&folder), expected);
+
+    // Changes, the way programs make them.
+    fs::write(folder.join("new.txt"), b"new file").unwrap();
+    fs::write(folder.join("hello.txt"), b"edited").unwrap();
+    fs::create_dir(folder.join("new folder")).unwrap();
+    fs::write(folder.join("new folder").join("big.bin"), noise(300_000, 9)).unwrap();
+    fs::rename(
+        folder.join("sub").join("two chunks.bin"),
+        folder.join("moved.bin"),
+    )
+    .unwrap();
+    fs::remove_file(folder.join("empty.txt")).unwrap();
+    fs::remove_dir(folder.join("empty folder")).unwrap();
+    let edited = snapshot(&folder);
+    assert_eq!(edited["hello.txt"].as_deref(), Some(&b"edited"[..]));
+    assert!(!edited.contains_key("empty.txt"));
+
+    // While it's open: no second mount, no extract, no locking it again
+    // into another vault.
+    let msg = failed(&env.run(&["unlock", &v], &format!("{PASSWORD}\n")));
+    assert!(msg.contains("already open"), "{msg}");
+    let msg = failed(&env.run(&["unlock", "--extract", &v], &format!("{PASSWORD}\n")));
+    assert!(msg.contains("open as a drive"), "{msg}");
+    let other = env.path("Other.lockbox");
+    let msg = failed(&env.run(
+        &["lock", &f, "--vault", other.to_str().unwrap()],
+        &format!("{PASSWORD}\n{PASSWORD}\n"),
+    ));
+    assert!(msg.contains("open vault"), "{msg}");
+
+    // `lockbox lock` on the original folder's path closes it.
+    let out = env.run(&["lock", &f], "");
+    ok(&out);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("closed"));
+    assert!(wait_for_exit(&mut child).success());
+    wait_until_gone(&folder);
     let msg = failed(&env.run(&["lock", &f], ""));
     assert!(msg.contains("already locked"), "{msg}");
+    ok(&env.run(&["verify", &v], &format!("{PASSWORD}\n")));
 
-    // Opening on a chosen letter, and closing by naming the vault.
+    // On a chosen letter, the changes are there; closing by naming the vault.
     let letter = ('D'..='Z')
         .rev()
         .find(|c| !PathBuf::from(format!("{c}:\\")).exists())
         .unwrap();
-    let mut child = env
-        .command()
-        .args(["unlock", &v, "--drive", &format!("{letter}:")])
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(format!("{PASSWORD}\n").as_bytes())
-        .unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    stdout.read_line(&mut line).unwrap();
-    assert_eq!(line.trim(), format!("{letter}:\\"));
+    let (mut child, drive) = unlock(&env, &v, &["--drive", &format!("{letter}:")]);
+    assert_eq!(drive, PathBuf::from(format!("{letter}:\\")));
+    assert_eq!(snapshot(&drive), edited);
     ok(&env.run(&["lock", &v], ""));
-    assert!(child.wait().unwrap().success());
+    assert!(wait_for_exit(&mut child).success());
 
-    // The vault is unchanged: extracting gives back the folder.
+    // Extracting gives back the edited folder.
     ok(&env.run(&["unlock", "--extract", &v], &format!("{PASSWORD}\n")));
-    assert_eq!(snapshot(&folder), expected);
+    assert_eq!(snapshot(&folder), edited);
+}
+
+#[test]
+fn a_killed_mount_keeps_the_old_or_new_version() {
+    if !winfsp_available() {
+        return;
+    }
+    let env = Env::new();
+    let folder = env.path("Private");
+    make_tree(&folder);
+    ok(&env.lock(&folder, "key.txt"));
+    let v = env.path("Private.lockbox").to_str().unwrap().to_string();
+    // What `make_tree` put there.
+    let old = noise(150_001, 2);
+
+    let (mut child, shown) = unlock(&env, &v, &[]);
+    assert_eq!(shown, folder);
+    let target = folder.join("sub").join("deeper").join("odd.bin");
+    assert_eq!(fs::read(&target).unwrap(), old);
+    let new = noise(600_000, 77);
+    let mut file = fs::File::options().write(true).open(&target).unwrap();
+    file.write_all(&new[..250_000]).unwrap();
+    // Stopped partway through the write, without closing the file.
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(file);
+
+    // The vault checks out, and opens again where it was.
+    ok(&env.run(&["verify", &v], &format!("{PASSWORD}\n")));
+    let (mut child, shown) = unlock(&env, &v, &[]);
+    assert_eq!(shown, folder);
+    let now = fs::read(&target).unwrap();
+    assert!(now == old || now == new[..250_000], "a mix of versions");
+    ok(&env.run(&["lock", &v], ""));
+    assert!(wait_for_exit(&mut child).success());
+    wait_until_gone(&folder);
+
+    // Killed again: extract still works on the folder's path.
+    let (mut child, _) = unlock(&env, &v, &[]);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    ok(&env.run(&["unlock", "--extract", &v], &format!("{PASSWORD}\n")));
+    assert!(folder.join("hello.txt").is_file());
 }

@@ -688,6 +688,7 @@ name = "lockbox-mount"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "getrandom",
  "lockbox-core",
  "lockbox-vault",
  "proptest",
@@ -712,6 +713,7 @@ dependencies = [
  "anyhow",
  "lockbox-core",
  "sha2",
+ "windows-sys",
  "zeroize",
 ]
 

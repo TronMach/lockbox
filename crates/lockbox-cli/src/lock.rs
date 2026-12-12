@@ -129,6 +129,12 @@ pub fn run(folder: &Path, vault_path: Option<&Path>, recovery: &RecoveryChoice) 
             if close_if_open(&root)? {
                 return Ok(());
             }
+            if lockbox_mount::remove_stale_mount_point(&source)? {
+                eprintln!(
+                    "Removed a mount point left at {} by a vault that didn't close normally.",
+                    source.display()
+                );
+            }
             bail!(
                 "{} is already locked into the vault {}",
                 source.display(),
@@ -159,9 +165,32 @@ fn close_if_open(root: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// Whether `path` is a link, junction or mount point rather than a folder.
+fn is_link(path: &Path) -> Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        Ok(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(meta.file_type().is_symlink())
+    }
+}
+
 fn create(source: &Path, root: &Path, recovery: &RecoveryChoice) -> Result<()> {
     if !source.is_dir() {
         bail!("{} isn't a folder", source.display());
+    }
+    if is_link(source)? {
+        // An open vault shows up as a mount point: locking it would move
+        // its files out of one vault into another.
+        bail!(
+            "{} is a link or an open vault, not a plain folder. Lockbox only locks plain folders",
+            source.display()
+        );
     }
     if source.to_str().is_none() {
         bail!("the folder's path isn't valid Unicode");

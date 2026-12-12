@@ -1,19 +1,22 @@
 //! Small Windows API helpers for the mount: loading WinFsp, the volume's
-//! security descriptor, free drive letters, and the named event that asks
-//! a mount to close.
+//! security descriptor, free drive letters and disk space, folder mount
+//! points (and removing stale ones), and the named event that asks a mount
+//! to close.
 //!
 //! This is the only module with `unsafe` besides the WinFsp layer. Each
 //! block says why it's sound.
 #![allow(unsafe_code)]
 
 use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LocalFree,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -22,7 +25,10 @@ use windows_sys::Win32::Security::{
     GetSecurityDescriptorLength, GetTokenInformation, PSECURITY_DESCRIPTOR, TOKEN_QUERY,
     TOKEN_USER, TokenUser,
 };
-use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FindClose, FindFirstFileW,
+    GetDiskFreeSpaceExW, GetLogicalDrives, WIN32_FIND_DATAW,
+};
 use windows_sys::Win32::System::Console::{
     CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
 };
@@ -187,6 +193,90 @@ pub fn drive_in_use(letter: char) -> bool {
     // SAFETY: as above.
     let used = unsafe { GetLogicalDrives() };
     used & (1 << (letter as u32 - 'A' as u32)) != 0
+}
+
+/// A path as a null-terminated UTF-16 buffer.
+fn wide_path(path: &Path) -> Vec<u16> {
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Total and free bytes on the disk holding `path`.
+pub fn disk_space(path: &Path) -> Option<(u64, u64)> {
+    let wpath = wide_path(path);
+    let (mut free, mut total) = (0u64, 0u64);
+    // SAFETY: `wpath` is null-terminated; the two outputs are valid u64s
+    // and the third is allowed to be null.
+    let ok = unsafe { GetDiskFreeSpaceExW(wpath.as_ptr(), &mut free, &mut total, null_mut()) };
+    (ok != 0).then_some((total, free))
+}
+
+/// The attributes and reparse tag of `path` itself (not what it links to),
+/// or `None` if nothing is there.
+fn attributes_and_tag(path: &Path) -> Option<(u32, u32)> {
+    let wpath = wide_path(path);
+    // SAFETY: WIN32_FIND_DATAW is plain data; all zeros is a valid value.
+    let mut data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+    // SAFETY: `wpath` is null-terminated and `data` is writable; the find
+    // handle is closed right after.
+    let find = unsafe { FindFirstFileW(wpath.as_ptr(), &mut data) };
+    if find == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    // SAFETY: closing the handle just opened.
+    unsafe { FindClose(find) };
+    // For a reparse point, dwReserved0 holds its tag.
+    Some((data.dwFileAttributes, data.dwReserved0))
+}
+
+/// Removes a mount point left at `path` by a `lockbox` that didn't close
+/// normally: a link folder (reparse point) that can't be opened any more.
+/// Removing it removes only the link. Returns whether there was one.
+pub fn remove_stale_mount_point(path: &Path) -> Result<bool> {
+    let Some((attributes, _tag)) = attributes_and_tag(path) else {
+        return Ok(false);
+    };
+    let is_link_folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+        && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    if !is_link_folder || std::fs::read_dir(path).is_ok() {
+        return Ok(false);
+    }
+    std::fs::remove_dir(path).map_err(|e| {
+        anyhow!(
+            "{} is left over from a vault that didn't close normally, and it can't be              removed: {e}",
+            path.display()
+        )
+    })?;
+    Ok(true)
+}
+
+/// Gets `path` ready for WinFsp to mount on: it must not exist, and its
+/// parent folder must. A stale mount point or an empty folder there is
+/// removed; anything else is refused.
+pub fn prepare_folder_mount_point(path: &Path) -> Result<()> {
+    remove_stale_mount_point(path)?;
+    if let Some((attributes, _)) = attributes_and_tag(path) {
+        let empty_folder = attributes & FILE_ATTRIBUTE_DIRECTORY != 0
+            && attributes & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && std::fs::read_dir(path).is_ok_and(|mut d| d.next().is_none());
+        if !empty_folder {
+            bail!(
+                "{} already exists, so the vault can't be opened there. Move it away, or open                  the vault on a drive letter with --drive",
+                path.display()
+            );
+        }
+        std::fs::remove_dir(path)
+            .map_err(|e| anyhow!("can't remove the empty folder {}: {e}", path.display()))?;
+    }
+    match path.parent() {
+        Some(parent) if parent.is_dir() => Ok(()),
+        _ => bail!(
+            "the folder that held {} is gone, so the vault can't be opened there. Open it on a              drive letter with --drive",
+            path.display()
+        ),
+    }
 }
 
 /// The name of the event that asks the mount of a vault to close.

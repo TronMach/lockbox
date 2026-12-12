@@ -213,20 +213,23 @@ fn verify_reports_a_missing_folder_entry() {
     make_tree(&folder);
     ok(&env.lock(&folder, "key.txt"));
     let vault = env.path("Private.lockbox");
-    let mut removed = false;
+    // Every folder entry goes, so folders holding files can't be reached.
+    // (An unreachable empty folder is only a note: deleting a folder can
+    // leave one when the PC stops at the wrong moment.)
+    let mut removed = 0;
     let mut stack = vec![vault.join("d")];
     while let Some(dir) = stack.pop() {
         for item in fs::read_dir(dir).unwrap() {
             let item = item.unwrap();
             if item.file_type().unwrap().is_dir() {
                 stack.push(item.path());
-            } else if !removed && item.file_name().to_string_lossy().ends_with(".dir") {
+            } else if item.file_name().to_string_lossy().ends_with(".dir") {
                 fs::remove_file(item.path()).unwrap();
-                removed = true;
+                removed += 1;
             }
         }
     }
-    assert!(removed);
+    assert_eq!(removed, 3);
     let msg = failed(&env.run(
         &["verify", vault.to_str().unwrap()],
         &format!("{PASSWORD}\n"),

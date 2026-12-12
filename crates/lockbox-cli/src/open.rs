@@ -1,11 +1,13 @@
-//! `lockbox unlock <vault>`: opens a vault as a read-only drive until it's
-//! locked again (Ctrl+C here, or `lockbox lock` from anywhere).
+//! `lockbox unlock <vault>`: opens a vault until it's locked again (Ctrl+C
+//! here, or `lockbox lock` from anywhere). It shows up where the folder was
+//! locked from, or on a drive letter with `--drive`. Changes are saved into
+//! the vault as programs save them.
 
 use std::io::Write;
 use std::path::Path;
 
 use anyhow::{Result, bail};
-use lockbox_mount::ReadOnlyFs;
+use lockbox_mount::{MountAt, VaultFs};
 
 use crate::prompt;
 use crate::vault::{self, Vault};
@@ -47,15 +49,31 @@ pub fn run(path: &Path, drive: Option<char>) -> Result<()> {
     let vault = Vault::open(&root, password.as_bytes())?;
     drop(password);
     let original = vault.read_info().ok();
-    let fs = ReadOnlyFs::new(vault, |problem| eprintln!("lockbox: {problem}"))?;
+    let fs = VaultFs::new(vault, |problem| eprintln!("lockbox: {problem}"))?;
+    let at = match (drive, &original) {
+        (Some(d), _) => MountAt::Drive(Some(d)),
+        (None, Some(folder)) => MountAt::Folder(folder.clone()),
+        (None, None) => {
+            eprintln!(
+                "lockbox: the vault doesn't say which folder it was locked from; opening it \
+                 on a drive letter instead"
+            );
+            MountAt::Drive(None)
+        }
+    };
     let lock_name = original.as_deref().unwrap_or(&root).display().to_string();
-    lockbox_mount::mount_and_wait(fs, drive, |point| {
-        // The drive on standard output, for scripts.
-        println!("{point}\\");
+    lockbox_mount::mount_and_wait(fs, at, |point| {
+        // Where it is, on standard output, for scripts: `Z:\` or a folder.
+        let shown = if point.ends_with(':') {
+            format!("{point}\\")
+        } else {
+            point.to_string()
+        };
+        println!("{shown}");
         std::io::stdout().flush().ok();
         eprintln!(
-            "Opened {} as {point}\\ (read-only for now). Leave this running; to lock it \
-             again, press Ctrl+C here or run `lockbox lock \"{lock_name}\"`.",
+            "Opened {} at {shown}. Changes are saved into the vault. Leave this running; to \
+             lock it again, press Ctrl+C here or run `lockbox lock \"{lock_name}\"`.",
             root.display()
         );
     })?;

@@ -87,6 +87,8 @@ pub fn run(path: &Path, to: Option<&Path>) -> Result<()> {
                 Some(t) => t,
                 None => vault.read_info()?,
             };
+            // A crashed mount can leave a link folder where the files go.
+            lockbox_mount::remove_stale_mount_point(&target)?;
             if target.exists() {
                 let empty = target.is_dir() && fs::read_dir(&target)?.next().is_none();
                 if !empty {
