@@ -21,9 +21,18 @@ use lockbox_tray::app::{Command, VaultState};
 use lockbox_tray::opener::Opener;
 use lockbox_tray::win::{self, Handle, Options, Prompter, Snapshot, dialog};
 use lockbox_vault::config::VaultList;
+use lockbox_vault::shell::{self, Registry};
 use zeroize::Zeroizing;
 
 const WAIT: Duration = Duration::from_secs(60);
+
+/// Held by the tests that open vaults: each opens on the highest free
+/// drive letter, so two at once could both pick the same one.
+static MOUNTS: Mutex<()> = Mutex::new(());
+
+fn one_mount_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    MOUNTS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 #[test]
 fn the_password_window_gives_back_what_was_typed() {
@@ -118,7 +127,11 @@ fn state(s: &Snapshot) -> &VaultState {
 
 fn wait_open(tray: &Handle) -> String {
     let s = tray
-        .wait_for(WAIT, |s| matches!(state(s), VaultState::Open(_)))
+        // The list may still be empty (a vault handed over by the
+        // right-click menu is added first).
+        .wait_for(WAIT, |s| {
+            matches!(s.vaults.first(), Some((_, VaultState::Open(_))))
+        })
         .unwrap_or_else(|| panic!("the vault didn't open: {:?}", tray.snapshot()));
     match state(&s) {
         VaultState::Open(Some(at)) => at.clone(),
@@ -137,6 +150,7 @@ fn the_tray_unlocks_a_vault_and_every_trigger_locks_it() {
     if !winfsp_available() {
         return;
     }
+    let _mounts = one_mount_at_a_time();
     let env = Env::new();
     let folder = env.path("Taxes");
     fs::create_dir(&folder).unwrap();
@@ -164,6 +178,7 @@ fn the_tray_unlocks_a_vault_and_every_trigger_locks_it() {
                     config_dir: config,
                 },
                 prompter: Box::new(answers),
+                startup: None,
             };
             win::run(options, move |h| tx.send(h).unwrap())
         })
@@ -250,4 +265,167 @@ fn the_tray_unlocks_a_vault_and_every_trigger_locks_it() {
         "{:?}",
         tray.snapshot().notices
     );
+}
+
+#[test]
+fn the_tray_reads_its_arguments() {
+    use std::ffi::OsString;
+    use win::Start;
+    let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+    assert_eq!(win::parse_args(&args(&[])), Ok(Start::Tray));
+    assert_eq!(
+        win::parse_args(&args(&["--unlock", r"C:\Taxes.lockbox"])),
+        Ok(Start::Unlock(PathBuf::from(r"C:\Taxes.lockbox")))
+    );
+    assert!(win::parse_args(&args(&["--unlock"])).is_err());
+    assert!(win::parse_args(&args(&["--unlock", ""])).is_err());
+    assert!(win::parse_args(&args(&["Taxes"])).is_err());
+}
+
+/// A registry key of its own under `HKCU\Software\LockboxTest`, removed
+/// when dropped, so the tests never touch the real menu or Run key.
+struct TestRegistry(String);
+
+impl TestRegistry {
+    fn new(name: &str) -> Self {
+        let root = format!(
+            r"Software\LockboxTest\{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        TestRegistry(root)
+    }
+
+    fn registry(&self) -> Registry {
+        Registry::under(&self.0)
+    }
+}
+
+impl Drop for TestRegistry {
+    fn drop(&mut self) {
+        let _ = Registry::remove_test_root(&self.0);
+    }
+}
+
+/// Starts a tray on its own thread with `startup` set.
+fn start_tray(
+    config: &Path,
+    answers: &Answers,
+    startup: Option<win::Startup>,
+) -> (Handle, std::thread::JoinHandle<anyhow::Result<()>>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let thread = {
+        let (config, answers) = (config.to_path_buf(), answers.clone());
+        std::thread::spawn(move || {
+            let options = Options {
+                config_dir: config.clone(),
+                opener: Opener {
+                    exe: PathBuf::from(env!("CARGO_BIN_EXE_lockbox")),
+                    config_dir: config,
+                },
+                prompter: Box::new(answers),
+                startup,
+            };
+            win::run(options, move |h| tx.send(h).unwrap())
+        })
+    };
+    (rx.recv_timeout(WAIT).expect("the tray started"), thread)
+}
+
+#[test]
+fn start_when_i_sign_in_writes_the_run_value() {
+    let env = Env::new();
+    let config = env.path("config");
+    fs::create_dir_all(&config).unwrap();
+    let test = TestRegistry::new("startup");
+    let tray_exe = env.path(r"Lockbox\lockbox-tray.exe");
+    let (tray, thread) = start_tray(
+        &config,
+        &Answers::default(),
+        Some(win::Startup {
+            registry: test.registry(),
+            tray: tray_exe.clone(),
+        }),
+    );
+    assert_eq!(tray.snapshot().start_at_sign_in, Some(false));
+    assert_eq!(test.registry().start_at_sign_in(), None);
+
+    tray.choose(Command::ToggleStartAtSignIn);
+    tray.wait_for(WAIT, |s| s.start_at_sign_in == Some(true))
+        .unwrap_or_else(|| panic!("not turned on: {:?}", tray.snapshot()));
+    assert_eq!(
+        test.registry().start_at_sign_in(),
+        Some(shell::run_value(&tray_exe))
+    );
+
+    tray.choose(Command::ToggleStartAtSignIn);
+    tray.wait_for(WAIT, |s| s.start_at_sign_in == Some(false))
+        .unwrap_or_else(|| panic!("not turned off: {:?}", tray.snapshot()));
+    assert_eq!(test.registry().start_at_sign_in(), None);
+
+    tray.choose(Command::Exit);
+    thread.join().unwrap().unwrap();
+    assert!(
+        tray.snapshot().notices.is_empty(),
+        "{:?}",
+        tray.snapshot().notices
+    );
+}
+
+#[test]
+fn unlock_with_lockbox_asks_the_running_tray() {
+    if !winfsp_available() {
+        return;
+    }
+    let _mounts = one_mount_at_a_time();
+    let env = Env::new();
+    let folder = env.path("Letters");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("note.txt"), b"dear").unwrap();
+    ok(&env.lock(&folder, "key.txt"));
+    let config = env.path("config");
+    let vault = VaultList::load_from(&config).unwrap().entries[0]
+        .path
+        .clone();
+    // As if the vault had been made elsewhere: the right-click menu adds
+    // it to the list.
+    VaultList::default().save_to(&config).unwrap();
+
+    let answers = Answers::default();
+    answers
+        .passwords
+        .lock()
+        .unwrap()
+        .push_back(PASSWORD.to_string());
+    let (tray, thread) = start_tray(&config, &answers, None);
+    assert!(tray.snapshot().vaults.is_empty());
+
+    // What a second `lockbox-tray --unlock <vault>` sends.
+    assert!(tray.send_unlock(&vault), "the tray didn't take the path");
+    let at = wait_open(&tray);
+    assert_eq!(fs::read(Path::new(&at).join("note.txt")).unwrap(), b"dear");
+    assert_eq!(
+        answers.asked.lock().unwrap()[0],
+        ("Unlock Letters".to_string(), None)
+    );
+    assert_eq!(VaultList::load_from(&config).unwrap().entries.len(), 1);
+
+    // Again while it's open: its folder is shown, nothing asked.
+    tray.unlock(&vault);
+    tray.wait_for(WAIT, |_| !answers.shown.lock().unwrap().is_empty())
+        .unwrap();
+    assert_eq!(answers.shown.lock().unwrap()[0], at);
+    assert_eq!(answers.asked.lock().unwrap().len(), 1);
+
+    // Something that isn't a vault: said so, nothing opened.
+    tray.unlock(&env.path("Nothing here"));
+    tray.wait_for(WAIT, |s| !s.notices.is_empty())
+        .unwrap_or_else(|| panic!("no notice: {:?}", tray.snapshot()));
+
+    tray.choose(Command::Exit);
+    thread.join().unwrap().unwrap();
+    assert!(!lockbox_mount::is_mounted(&vault));
 }

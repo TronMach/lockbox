@@ -8,6 +8,8 @@
 //!   decrypts it back into a folder and removes the vault.
 //! - `lockbox vaults` lists the vaults the tray app shows and sets where
 //!   each one opens.
+//! - `lockbox menu add` puts "Lock with Lockbox" and "Unlock with Lockbox"
+//!   on folders' right-click menu (Windows).
 //! - `lockbox passwd`, `lockbox recover` and `lockbox verify` change the
 //!   password, reset it with the recovery key, and check every chunk.
 //!
@@ -18,6 +20,7 @@ mod extract;
 mod journal;
 mod keys;
 mod lock;
+mod menu;
 mod open;
 mod prompt;
 mod settings;
@@ -65,6 +68,10 @@ enum Command {
         /// showing it on screen. The file mustn't exist yet.
         #[arg(long, value_name = "FILE")]
         recovery_key_out: Option<PathBuf>,
+        /// Wait for Enter before exiting, so a window opened for this
+        /// command stays open (the right-click menu uses it).
+        #[arg(long)]
+        wait_at_end: bool,
     },
     /// Open a vault on a drive letter or where its folder was (needs
     /// WinFsp), or with --extract, decrypt it back into a normal folder.
@@ -117,6 +124,22 @@ enum Command {
         #[command(subcommand)]
         command: VaultsCommand,
     },
+    /// "Lock with Lockbox" and "Unlock with Lockbox" on folders'
+    /// right-click menu (Windows; the installer adds them).
+    Menu {
+        #[command(subcommand)]
+        command: MenuCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum MenuCommand {
+    /// Add them, running this lockbox.exe and the lockbox-tray.exe beside it.
+    Add,
+    /// Remove them.
+    Remove,
+    /// Say whether they're there, and which copy of Lockbox they run.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -151,6 +174,7 @@ fn run(cli: Cli) -> Result<bool> {
             vault,
             use_recovery_key,
             recovery_key_out,
+            wait_at_end: _,
         } => {
             let choice = lock::RecoveryChoice {
                 reuse: use_recovery_key,
@@ -184,18 +208,39 @@ fn run(cli: Cli) -> Result<bool> {
             VaultsCommand::Remove { vault } => vaults::remove(&vault)?,
             VaultsCommand::OpenAt { vault, place } => vaults::open_at(&vault, place)?,
         },
+        Command::Menu { command } => match command {
+            MenuCommand::Add => menu::add()?,
+            MenuCommand::Remove => menu::remove()?,
+            MenuCommand::Status => menu::status()?,
+        },
     }
     Ok(true)
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli) {
+    let wait = matches!(
+        cli.command,
+        Command::Lock {
+            wait_at_end: true,
+            ..
+        }
+    );
+    let code = match run(cli) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
             eprintln!("lockbox: {e:#}");
             ExitCode::FAILURE
         }
+    };
+    if wait {
+        // The window the right-click menu opened closes when this exits:
+        // keep the outcome (or the error) on screen until it's read.
+        eprintln!();
+        eprintln!("Press Enter to close this window.");
+        let mut line = String::new();
+        let _ = std::io::stdin().read_line(&mut line);
     }
+    code
 }

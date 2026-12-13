@@ -258,18 +258,47 @@ Built on milestone 6 with the long-path fix (`14c603e`, PR #6's branch).
 
 Tests: `lockbox-vault` config tests (list format, edits, paths compared without case on Windows); `cli.rs` `the_vault_list_keeps_itself_and_can_be_edited`; `mount.rs` now checks the drive-letter default, `--at-folder`, the list's choice and the flag winning over it; 19 unit tests in `lockbox-tray` (menu ids, every trigger, idle once per spell, a lock while opening, exit waiting for closes, refresh following the command line and the disk, settings and shortcut parsing); `lockbox-cli/tests/tray.rs` on Windows: the password window (type, OK, Cancel, the red line), and the tray opening a real vault with a wrong then a right password, then locking it by the shortcut, a screen lock, sleep, from the menu after the command line opened it, and "Lock all and exit". Windows' messages are posted to the tray's window in that test; the real key presses, screen lock and sleep need his PC (below).
 
-## Next: milestone 8, right-click menu and installer
+**Checked on JohnMark's PC (2026-12-12):** he unlocked a test vault (`TrayTest`) from the tray and it opened on `Z:`; Ctrl+Alt+L locked it; with Lock automatically at 5 minutes it locked by itself when left alone. Win+L and sleep were skipped: Win+L turns off his eye tracker, so PC checks must never use Win+L (CI's tray test covers the screen-lock and sleep messages). The heavy-load steps ran on his PC the same day (a lighter run: drive `V:` only, 20 kills, 5,000 exerciser steps): sections 1 to 3 pass after the long-path fix; the overnight soak (section 4) wasn't run, as the PC can't stay on overnight.
 
-**First, try the tray on JohnMark's PC** (needs the PC; none of it changes his machine's settings):
+### Milestone 8: right-click menu, installer, tray at sign-in (2026-12-12)
 
-1. Build: `cargo build --release -p lockbox-cli -p lockbox-tray`, then run `target\release\lockbox-tray.exe` (it finds `lockbox.exe` beside it).
-2. Lock a test folder with `lockbox lock` (it appears in the tray's menu), Unlock it from the tray, check it opens on a drive letter, Show files, then Lock.
-3. With it open: press Ctrl+Alt+L; then Win+L; then Sleep from the Start menu and wake it. Each time the vault should be locked (the drive gone) after.
-4. Set Lock automatically to 5 minutes, leave the PC alone for 5 minutes, and check it locked.
-5. Look at the password window and the menu at his screen's scaling, and say if anything reads badly.
+**Right-click menu** (`lockbox-vault/src/shell.rs`, `lockbox menu add | remove | status`): two classic Explorer verbs under `HKCU\Software\Classes\Directory\shell`, so no administrator. On Windows 11 they're under "Show more options" (the first-level menu needs a packaged app with a COM handler; not worth it for now).
 
-The heavy-load steps ran on his PC on 2026-12-12 (a lighter run: drive `V:` only, 20 kills, 5,000 exerciser steps): sections 1 to 3 pass after the long-path fix; the overnight soak (section 4) wasn't run, as the PC can't stay on overnight.
+- **Lock with Lockbox** (`Lockbox.Lock`), on every folder: runs `"<lockbox.exe>" lock --wait-at-end "%V"` in a console window. That's the same tested lock as the command line (new password twice, the recovery key shown and two of its words typed back, crash-safe journal); `--wait-at-end` keeps the window open with "Press Enter to close this window." so the outcome, or the error, can be read. On an open vault it closes it, as `lockbox lock <vault>` does.
+- **Unlock with Lockbox** (`Lockbox.Unlock`), only on folders ending in `.lockbox` (`AppliesTo` = `System.ItemName:~>".lockbox"`): runs `"<lockbox-tray.exe>" --unlock "%V"`. If the tray is running, the new process hands the path over (`WM_COPYDATA` to the tray's window, after `AllowSetForegroundWindow` so the password window can come to the front) and ends; otherwise it becomes the tray and unlocks. The tray adds the vault to its list if it isn't there, asks for the password, and for a vault that's already open shows its files instead.
+- Both are single-folder (`MultiSelectModel=Single`). `lockbox menu add` writes the commands for the `lockbox.exe` it runs and the `lockbox-tray.exe` beside it (it refuses without the tray); `status` says `off`, `on: …` or `on, for another copy of Lockbox: …` (a build folder versus the install). `LOCKBOX_REGISTRY_ROOT` moves everything under a test key, which the tests use so they never touch the real menu.
 
-**Then milestone 8** (plan.md section 5): "Lock with Lockbox" / "Unlock with Lockbox" on folders' right-click menu (`HKCU\Software\Classes\Directory\shell`, no administrator), and an installer that bundles WinFsp. Starting the tray when he signs in belongs there too (a `Run` key the installer writes).
+**Start when I sign in:** a tick in the tray's menu, kept as the `HKCU\...\CurrentVersion\Run` value `Lockbox` = `"<lockbox-tray.exe>"`. The installer sets the same value. The menu reads the registry each time it opens, so the installer and the tray never disagree.
 
-Open question from 2026-12-12, still his: a save that fails leaves a readable 0-byte file in its place rather than an error to the program. Milestone 7 didn't touch saving.
+**Installer** (`packaging/windows/Lockbox.iss`, Inno Setup 6, built by `tools/package.ps1` into `target\installer\Lockbox-Setup-<version>.exe`):
+
+- Installs for the person running it, without administrator rights, into `%LOCALAPPDATA%\Programs\Lockbox`: `lockbox.exe`, `lockbox-tray.exe`, `LICENSE.txt`, and a Start menu shortcut to the tray.
+- **WinFsp:** if it's missing or older than 2.1, Setup runs WinFsp's own installer (2.2.26323, bundled, checked against its SHA-256 when packaging), which asks for an administrator once because WinFsp installs for the whole computer. If that's declined, Lockbox still installs and says WinFsp is needed (run Setup again, or get it from winfsp.dev).
+- Two choices, both ticked: the right-click menu (`lockbox menu add`, or `menu remove` if unticked on an update) and starting at sign-in. "Start Lockbox now" on the last page.
+- **Updating:** Setup stops, with a message, while the tray runs or a listed vault is open (`lockbox vaults list` from the installed copy), since closing them by force could lose a save. Lock, Exit the tray, run Setup again.
+- **Uninstalling** removes the programs, the shortcut, the menu and the `Run` value. WinFsp, the vaults, the vault list and the settings in `%APPDATA%\Lockbox` stay. It also refuses while the tray runs.
+- No licence page to accept (GPL needs no acceptance); the licence is installed beside the programs. Not code-signed, so Windows SmartScreen warns the first time ("More info", then "Run anyway").
+
+**Decisions:**
+
+- The Lock verb uses the command line in a console rather than a tray window: locking a folder needs the new password twice and the recovery key written down and checked, and the console flow already does all of that and is tested; a window for it can come later.
+- Per-user install, not Program Files: the menu and the `Run` value are per-user anyway, and an elevated install could write them for the administrator's account instead of the person's.
+- Inno Setup 6, as OpenBook's Windows packages use; WiX would need an MSI chain for WinFsp's MSI.
+
+Tests: `shell.rs` unit tests (the commands quote paths; compared without case); `lockbox-tray` unit tests for "Unlock with Lockbox" (adds an unlisted vault, asks, shows an open one, refuses a non-vault) and the Start when I sign in tick; on Windows, `menu.rs` (add refuses without the tray; add writes every value; status sees another copy; remove twice; `lock --wait-at-end` waits after both a failure and a real lock) and `tray.rs` (`--unlock` argument parsing; the tick writes and removes the `Run` value under a test key; a path handed over by `WM_COPYDATA` is added, asked and opened through WinFsp, then shown when open, and a non-vault gives a notice). A new CI job, **Installer (Windows)**, builds the setup on a runner without WinFsp and runs `tools/test-install.ps1`: silent install with both choices, the files and registry values, WinFsp installed by Setup, a vault locked and opened with the installed programs, the Unlock command handing over to the running tray (its password window opens), Setup refusing while the tray runs, an update without start-at-sign-in, and uninstalling (everything gone except WinFsp and the vault). The setup and the logs are kept as the job's artifact.
+
+## Next: milestone 9, moving real files
+
+**First, a few checks on JohnMark's PC** (about 10 minutes; nothing uses Win+L or needs the PC on overnight):
+
+1. Get the setup: from the PR's CI run, Artifacts, `lockbox-setup` (or build it: `powershell -File tools/package.ps1`). If the tray is running, Exit it first. Run `Lockbox-Setup-0.1.0.exe`; SmartScreen may warn, since it isn't signed. WinFsp 2.2 is already on his PC, so no administrator question should come up.
+2. Right-click a small test folder (File Explorer, Show more options): Lock with Lockbox. Type a password twice, type back the two recovery words, read the result, press Enter.
+3. Right-click the new `.lockbox` folder: Unlock with Lockbox should be there (and not on ordinary folders). Type the password; it opens on a drive letter. Right-click it again with it open: its files are shown.
+4. In the tray's menu, untick and tick Start when I sign in. Optional: sign out and back in (Start, his name, Sign out), and check the shield comes back.
+5. Say if the right-click items, the console window or the password window read badly at his screen's scaling.
+
+**Then milestone 9** (plan.md section 5): move his real files from File Lock Pro (already unlocked) into Lockbox, one folder at a time, keeping a backup until each one is verified (`lockbox verify`, then opening the files).
+
+Noticed while testing milestone 8 (not fixed yet): two vaults opening at the same moment on "the highest free drive letter" can both pick the same letter, and the second hides the first (CI's tray tests met it and now take turns, as the mount tests already did). The tray's Unlock all opens vaults at the same time, so with two or more vaults it could happen there. A fix for later: the tray opens them one after another, or the mount picks its letter and claims it in one step.
+
+Open question from 2026-12-12, still his: a save that fails leaves a readable 0-byte file in its place rather than an error to the program. Milestones 7 and 8 didn't touch saving.

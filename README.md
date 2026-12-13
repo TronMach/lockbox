@@ -2,7 +2,7 @@
 
 A Windows folder locker that encrypts each locked folder into a vault and shows it back at its original path only while it's unlocked. It runs in user mode (through [WinFsp](https://winfsp.dev/)), so a bug crashes Lockbox, not Windows.
 
-**Status:** milestone 7 of 9 (tray app and auto-lock) built. `lockbox` locks a folder into a vault, opens it on a drive letter (or where the folder was) through WinFsp, and the tray app unlocks and locks vaults and locks them by itself on a shortcut, screen lock, sleep or idle. There's no installer yet, and real files wait for milestone 9. Where things stand and what comes next: [docs/STATUS.md](docs/STATUS.md). The full design: [docs/plan.md](docs/plan.md).
+**Status:** milestone 8 of 9 (right-click menu and installer) built. `lockbox` locks a folder into a vault, opens it on a drive letter (or where the folder was) through WinFsp, and the tray app unlocks and locks vaults and locks them by itself on a shortcut, screen lock, sleep or idle. Folders' right-click menu has Lock with Lockbox and Unlock with Lockbox, and `Lockbox-Setup-<version>.exe` installs it all, with WinFsp if it's missing. Real files wait for milestone 9. Where things stand and what comes next: [docs/STATUS.md](docs/STATUS.md). The full design: [docs/plan.md](docs/plan.md).
 
 ## Using the command-line tool
 
@@ -16,9 +16,14 @@ lockbox passwd <vault>                change the password (no file is encrypted 
 lockbox recover <vault>               set a new password with the 24-word recovery key
 lockbox verify <vault>                check every name and chunk and report damage
 lockbox vaults list                   the vaults the tray shows; also add, remove, open-at
+lockbox menu add                      Lock / Unlock with Lockbox on folders' right-click menu; also remove, status
 ```
 
 `<vault>` can be the vault folder or the folder it was locked from. `lockbox-tray.exe` (beside `lockbox.exe`) puts a shield in the notification area with the same vaults: Unlock, Lock, Unlock all, Lock all, and locking by itself on Ctrl+Alt+L, screen lock, sleep or idle (settings in its menu and in `tray.txt`). `lockbox help <command>` lists the options (`--vault`, `--to`, `--use-recovery-key`, `--recovery-key-out`, `--new-recovery-key`). If a lock or unlock is interrupted (crash, power cut, a file in use), run the same command again to finish it; `unlock --extract` also rolls back an unfinished lock. Without the password or the recovery key, the files can't be recovered: there is no back door.
+
+## Installing
+
+`powershell -File tools/package.ps1` builds `target\installer\Lockbox-Setup-<version>.exe` (needs [Inno Setup 6](https://jrsoftware.org/isdl.php) besides the build tools). It installs for the current user into `%LOCALAPPDATA%\Programs\Lockbox` without administrator rights, adds the right-click menu, starts the tray at sign-in (both can be unticked), and runs WinFsp's own installer when WinFsp is missing, which asks for an administrator once. Uninstalling leaves WinFsp, the vaults and the settings.
 
 ## Layout
 
@@ -26,9 +31,10 @@ lockbox vaults list                   the vaults the tray shows; also add, remov
 |---|---|---|
 | `crates/lockbox-core` | Vault format and encryption, no Windows code | 2 |
 | `crates/lockbox-cli` | The `lockbox` command-line tool | 3 |
-| `crates/lockbox-vault` | Vault layout on disk, the crash-safe journal, settings and the vault list | 3, 7 |
+| `crates/lockbox-vault` | Vault layout on disk, the crash-safe journal, settings, the vault list and the right-click menu's registry values | 3, 7, 8 |
 | `crates/lockbox-mount` | WinFsp mount of an unlocked vault | 4, 5 |
-| `crates/lockbox-tray` | Tray app, password window, auto-lock | 7 |
+| `crates/lockbox-tray` | Tray app, password window, auto-lock, Unlock with Lockbox | 7, 8 |
+| `packaging/windows`, `tools/package.ps1` | The installer (Inno Setup) | 8 |
 
 ## Building
 

@@ -120,6 +120,39 @@ jobs:
             ${{ runner.temp }}/mmtrial/*.log
           if-no-files-found: ignore
 
+
+  installer:
+    # Milestone 8: builds the setup, installs it on a machine without WinFsp
+    # (so Setup installs WinFsp too), uses it, updates and uninstalls it.
+    name: Installer (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: installer
+      - name: Build the setup
+        shell: pwsh
+        run: ./tools/package.ps1
+      - name: Install, use, update and uninstall it
+        shell: pwsh
+        run: ./tools/test-install.ps1
+      - name: Keep the setup and logs
+        if: success() || failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lockbox-setup
+          path: |
+            target/installer/Lockbox-Setup-*.exe
+            target/installer/logs/
+          if-no-files-found: warn
+
   deny:
     name: Licences and advisories (cargo deny)
     runs-on: windows-latest

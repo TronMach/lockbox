@@ -12,16 +12,20 @@ pub mod dialog;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
+use lockbox_vault::shell::Registry;
 use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
+use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::RemoteDesktop::{
     NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
@@ -48,6 +52,14 @@ use crate::opener::{self, OpenError, Opener};
 const WM_TRAY: u32 = WM_APP + 1;
 /// A worker finished.
 const WM_RESULT: u32 = WM_APP + 2;
+/// "Unlock with Lockbox" paths are waiting in [`Shared::unlocks`].
+const WM_UNLOCK: u32 = WM_APP + 3;
+/// `WM_COPYDATA`'s tag for a path to unlock, from a second
+/// `lockbox-tray --unlock` (the right-click menu).
+const COPYDATA_UNLOCK: usize = 0x4C42_0001;
+/// The window's class and title, which a second start looks for.
+const CLASS: &str = "LockboxTray";
+const TITLE: &str = "Lockbox";
 const TIMER_ID: usize = 1;
 const TIMER_MS: u32 = 5_000;
 const HOTKEY_ID: i32 = 1;
@@ -119,11 +131,16 @@ pub struct Snapshot {
     pub notices: Vec<(String, String)>,
     pub hotkey_problem: Option<String>,
     pub tooltip: String,
+    /// Whether the menu shows "Start when I sign in" ticked (`None`: not
+    /// shown).
+    pub start_at_sign_in: Option<bool>,
 }
 
 struct Shared {
     snapshot: Mutex<Snapshot>,
     changed: Condvar,
+    /// Paths to unlock, from the right-click menu.
+    unlocks: Mutex<VecDeque<PathBuf>>,
 }
 
 /// Talks to a running tray from another thread.
@@ -158,6 +175,23 @@ impl Handle {
     /// As if the PC were going to sleep.
     pub fn suspend(&self) {
         self.post(WM_POWERBROADCAST, PBT_APMSUSPEND, 0);
+    }
+
+    /// As if "Unlock with Lockbox" were chosen on `path`.
+    pub fn unlock(&self, path: &Path) {
+        self.shared
+            .unlocks
+            .lock()
+            .unwrap()
+            .push_back(path.to_path_buf());
+        self.post(WM_UNLOCK, 0, 0);
+    }
+
+    /// As a second `lockbox-tray --unlock <path>` asks: sends the path to
+    /// the window with `WM_COPYDATA` from this thread. Returns whether the
+    /// tray took it.
+    pub fn send_unlock(&self, path: &Path) -> bool {
+        send_unlock_to(self.hwnd as HWND, path)
     }
 
     /// Rechecks the vaults and the idle time now rather than in 5 seconds.
@@ -212,6 +246,7 @@ struct State {
     asks: VecDeque<Action>,
     /// Closes started and not yet reported.
     closing: usize,
+    startup: Option<Startup>,
 }
 
 thread_local! {
@@ -225,6 +260,19 @@ fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
     STATE.with(|s| s.borrow_mut().as_mut().map(f))
 }
 
+/// Where "Start when I sign in" is kept, and the program it starts.
+pub struct Startup {
+    pub registry: Registry,
+    /// `lockbox-tray.exe`.
+    pub tray: PathBuf,
+}
+
+impl Startup {
+    fn is_on(&self) -> bool {
+        self.registry.start_at_sign_in().is_some()
+    }
+}
+
 /// What [`run`] needs.
 pub struct Options {
     /// Lockbox's settings folder (vault list, `tray.txt`, logs).
@@ -233,6 +281,8 @@ pub struct Options {
     pub opener: Opener,
     /// Asks the questions.
     pub prompter: Box<dyn Prompter>,
+    /// "Start when I sign in" (`None` leaves it off the menu).
+    pub startup: Option<Startup>,
 }
 
 /// Runs the tray on this thread until it exits. `ready` gets a [`Handle`]
@@ -242,8 +292,9 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
         config_dir,
         opener,
         prompter,
+        startup,
     } = options;
-    let class = wide("LockboxTray");
+    let class = wide(CLASS);
     // SAFETY: plain Win32 calls; every pointer passed points at a live
     // local for the length of the call.
     let hwnd = unsafe {
@@ -256,7 +307,7 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
             ..std::mem::zeroed()
         };
         RegisterClassExW(&wc);
-        let title = wide("Lockbox");
+        let title = wide(TITLE);
         // A hidden top-level window: message-only windows don't get the
         // sleep and sign-out broadcasts.
         let hwnd = CreateWindowExW(
@@ -282,11 +333,13 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
     };
 
     let probe = SystemProbe;
-    let (app, notices) = App::load(&config_dir, &probe);
+    let (mut app, notices) = App::load(&config_dir, &probe);
+    app.start_at_sign_in = startup.as_ref().map(Startup::is_on);
     let (tx, rx) = channel();
     let shared = Arc::new(Shared {
         snapshot: Mutex::new(Snapshot::default()),
         changed: Condvar::new(),
+        unlocks: Mutex::new(VecDeque::new()),
     });
     STATE.with(|s| {
         *s.borrow_mut() = Some(State {
@@ -303,6 +356,7 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
             session: false,
             asks: VecDeque::new(),
             closing: 0,
+            startup,
         })
     });
     PROMPTER.with(|p| *p.borrow_mut() = Some(prompter));
@@ -335,9 +389,42 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
     Ok(())
 }
 
+/// What `lockbox-tray.exe` was asked to do.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Start {
+    /// Just run (the Start menu, or signing in).
+    Tray,
+    /// `--unlock <path>`: "Unlock with Lockbox" on the right-click menu.
+    Unlock(PathBuf),
+}
+
+/// Reads `lockbox-tray.exe`'s arguments (without the program name).
+pub fn parse_args(args: &[OsString]) -> Result<Start, String> {
+    match args {
+        [] => Ok(Start::Tray),
+        [flag, path] if flag == "--unlock" && !path.is_empty() => {
+            Ok(Start::Unlock(PathBuf::from(path)))
+        }
+        _ => Err(format!(
+            "lockbox-tray {}: run it with no arguments, or with --unlock <vault> as the \
+             right-click menu does.",
+            env!("CARGO_PKG_VERSION")
+        )),
+    }
+}
+
 /// `lockbox-tray.exe`'s main: one tray per signed-in user, with the real
-/// dialogs. Returns the exit code.
+/// dialogs. `--unlock <vault>` asks the running tray to unlock it, or
+/// starts the tray and does. Returns the exit code.
 pub fn start() -> i32 {
+    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let what = match parse_args(&args) {
+        Ok(w) => w,
+        Err(usage) => {
+            message_box(&usage);
+            return 2;
+        }
+    };
     // SAFETY: plain Win32 calls with live arguments.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -345,11 +432,26 @@ pub fn start() -> i32 {
         // Held until the process ends.
         let mutex = CreateMutexW(null_mut(), 0, name.as_ptr());
         if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
-            message_box(
-                "Lockbox is already running. Look for the shield in the notification area \
-                 (you may need to click the ^ arrow).",
-            );
-            return 0;
+            return match what {
+                Start::Unlock(path) => {
+                    if forward_unlock(&path) {
+                        0
+                    } else {
+                        message_box(
+                            "Lockbox is running but didn't answer. Unlock the vault from the \
+                             shield in the notification area.",
+                        );
+                        1
+                    }
+                }
+                Start::Tray => {
+                    message_box(
+                        "Lockbox is already running. Look for the shield in the notification \
+                         area (you may need to click the ^ arrow).",
+                    );
+                    0
+                }
+            };
         }
     }
     let config_dir = match lockbox_vault::config::config_dir() {
@@ -366,18 +468,108 @@ pub fn start() -> i32 {
             return 1;
         }
     };
+    let startup = std::env::current_exe().ok().map(|tray| Startup {
+        registry: Registry::from_env(),
+        tray,
+    });
     let options = Options {
         config_dir,
         opener,
         prompter: Box::new(Dialogs),
+        startup,
     };
-    match run(options, |_| {}) {
+    let ready = move |tray: Handle| {
+        if let Start::Unlock(path) = what {
+            tray.unlock(&path);
+        }
+    };
+    match run(options, ready) {
         Ok(()) => 0,
         Err(e) => {
             message_box(&format!("Lockbox can't start: {e:#}"));
             1
         }
     }
+}
+
+/// Hands `path` to the tray that's already running (it may still be
+/// starting, so this looks for its window for a few seconds).
+fn forward_unlock(path: &Path) -> bool {
+    let class = wide(CLASS);
+    let title = wide(TITLE);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        // SAFETY: both names are null-terminated.
+        let hwnd = unsafe { FindWindowW(class.as_ptr(), title.as_ptr()) };
+        if !hwnd.is_null() {
+            return send_unlock_to(hwnd, path);
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Sends `path` to the tray's window as `WM_COPYDATA`, letting it bring
+/// its password window to the front (this process was started by a click,
+/// so it may; the tray, running in the background, may not).
+fn send_unlock_to(hwnd: HWND, path: &Path) -> bool {
+    let text: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let data = COPYDATASTRUCT {
+        dwData: COPYDATA_UNLOCK,
+        cbData: (text.len() * 2) as u32,
+        lpData: text.as_ptr() as *mut _,
+    };
+    let mut answer: usize = 0;
+    // SAFETY: `hwnd` is a window handle (a stale one makes the calls
+    // fail); `data` and the text it points at outlive the call, which
+    // copies them into the receiving process.
+    unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 {
+            AllowSetForegroundWindow(pid);
+        }
+        let sent = SendMessageTimeoutW(
+            hwnd,
+            WM_COPYDATA,
+            0,
+            &data as *const COPYDATASTRUCT as isize,
+            SMTO_ABORTIFHUNG,
+            10_000,
+            &mut answer,
+        );
+        sent != 0 && answer == 1
+    }
+}
+
+/// The longest path accepted over `WM_COPYDATA` (UTF-16 units).
+const MAX_PATH_UNITS: usize = 32_767;
+
+/// Reads a path sent by [`send_unlock_to`].
+///
+/// # Safety
+/// `lparam` must be the `COPYDATASTRUCT` pointer of a `WM_COPYDATA`
+/// message being handled now.
+unsafe fn received_unlock(lparam: LPARAM) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    // SAFETY: the caller's promise; Windows keeps the data alive until
+    // the message returns.
+    let data = unsafe { &*(lparam as *const COPYDATASTRUCT) };
+    let units = data.cbData as usize / 2;
+    if data.dwData != COPYDATA_UNLOCK
+        || data.cbData % 2 != 0
+        || units == 0
+        || units > MAX_PATH_UNITS
+        || data.lpData.is_null()
+    {
+        return None;
+    }
+    // SAFETY: `lpData` points at `cbData` bytes; u16 alignment is
+    // Windows' (it copies into an aligned buffer).
+    let text = unsafe { std::slice::from_raw_parts(data.lpData as *const u16, units) };
+    Some(PathBuf::from(OsString::from_wide(text)))
 }
 
 fn message_box(text: &str) {
@@ -468,6 +660,31 @@ unsafe extern "system" fn window_proc(
             drain_results(hwnd);
             Some(0)
         }
+        WM_COPYDATA => {
+            // SAFETY: this is the WM_COPYDATA being handled.
+            match unsafe { received_unlock(lparam) } {
+                Some(path) => {
+                    // Answer the sender at once; the password window
+                    // comes from the posted message.
+                    with_state(|s| s.shared.unlocks.lock().unwrap().push_back(path));
+                    // SAFETY: our live window.
+                    unsafe { PostMessageW(hwnd, WM_UNLOCK, 0, 0) };
+                    Some(1)
+                }
+                None => Some(0),
+            }
+        }
+        WM_UNLOCK => {
+            let paths: Vec<PathBuf> =
+                with_state(|s| s.shared.unlocks.lock().unwrap().drain(..).collect())
+                    .unwrap_or_default();
+            for path in paths {
+                let actions =
+                    with_state(|s| s.app.unlock_path(&path, &s.probe)).unwrap_or_default();
+                carry_out(hwnd, actions);
+            }
+            Some(0)
+        }
         WM_DESTROY => {
             remove_icon(hwnd);
             // SAFETY: our live window.
@@ -552,6 +769,21 @@ fn carry_out(hwnd: HWND, actions: Vec<Action>) {
                 }
             }
             Action::Notify { title, text } => notify(hwnd, &title, &text),
+            Action::SetStartAtSignIn(on) => {
+                let actions = with_state(|s| {
+                    let Some(startup) = &s.startup else {
+                        return Vec::new();
+                    };
+                    let result = startup
+                        .registry
+                        .set_start_at_sign_in(on.then_some(startup.tray.as_path()));
+                    let now = startup.is_on();
+                    s.app
+                        .start_at_sign_in_changed(Some(now), result.err().map(|e| format!("{e:#}")))
+                })
+                .unwrap_or_default();
+                queue.extend(actions);
+            }
             Action::Quit => {
                 // SAFETY: our live window.
                 unsafe { DestroyWindow(hwnd) };
@@ -673,6 +905,8 @@ fn idle_time() -> Duration {
 fn show_menu(hwnd: HWND) {
     let Some(items) = with_state(|s| {
         let _ = s.app.refresh(&s.probe);
+        // The installer or another copy may have changed it.
+        s.app.start_at_sign_in = s.startup.as_ref().map(Startup::is_on);
         s.app.menu()
     }) else {
         return;
@@ -828,6 +1062,7 @@ fn publish() {
             notices: s.notices.clone(),
             hotkey_problem: s.app.hotkey_problem.clone(),
             tooltip: s.app.tooltip(),
+            start_at_sign_in: s.app.start_at_sign_in,
         };
         let old = s.shared.snapshot.lock().unwrap().tooltip.clone();
         let tip_hwnd = (old != snapshot.tooltip && s.icon).then_some(s.hwnd);
