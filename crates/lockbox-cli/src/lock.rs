@@ -104,12 +104,25 @@ fn split_rel(rel: &str) -> (&str, &str) {
     }
 }
 
-pub fn run(folder: &Path, vault_path: Option<&Path>, recovery: &RecoveryChoice) -> Result<()> {
+/// What `lockbox lock` did (`--windows` shows it).
+#[cfg_attr(not(windows), allow(dead_code))]
+pub enum Outcome {
+    /// Locked a folder (or finished an interrupted lock) into `vault`.
+    Locked {
+        files: usize,
+        folders: usize,
+        vault: std::path::PathBuf,
+    },
+    /// Closed this open vault.
+    Closed(std::path::PathBuf),
+}
+
+pub fn run(folder: &Path, vault_path: Option<&Path>, recovery: &RecoveryChoice) -> Result<Outcome> {
     let source = fsutil::absolute(folder)?;
     if vault_path.is_none() && vault::read_header(&source).is_ok() {
         // He named the vault itself: close it if it's open.
         if close_if_open(&source)? {
-            return Ok(());
+            return Ok(Outcome::Closed(source));
         }
         bail!(
             "{} is a Lockbox vault and it isn't open, so it's already locked",
@@ -127,7 +140,7 @@ pub fn run(folder: &Path, vault_path: Option<&Path>, recovery: &RecoveryChoice) 
     if root.join(vault::HEADER_FILE).is_file() {
         if !root.join(vault::JOURNAL_FILE).is_file() {
             if close_if_open(&root)? {
-                return Ok(());
+                return Ok(Outcome::Closed(root));
             }
             if lockbox_mount::remove_stale_mount_point(&source)? {
                 eprintln!(
@@ -180,7 +193,7 @@ fn is_link(path: &Path) -> Result<bool> {
     }
 }
 
-fn create(source: &Path, root: &Path, recovery: &RecoveryChoice) -> Result<()> {
+fn create(source: &Path, root: &Path, recovery: &RecoveryChoice) -> Result<Outcome> {
     if !source.is_dir() {
         bail!("{} isn't a folder", source.display());
     }
@@ -210,7 +223,7 @@ fn create(source: &Path, root: &Path, recovery: &RecoveryChoice) -> Result<()> {
         prompt::recovery_key()?
     } else {
         let key = RecoveryKey::generate()?;
-        keys::show_new_recovery_key(&key, recovery.out, root)?;
+        keys::show_new_recovery_key(&key, recovery.out, root, &[source, root])?;
         key
     };
     if recovery.reuse {
@@ -232,7 +245,7 @@ fn create(source: &Path, root: &Path, recovery: &RecoveryChoice) -> Result<()> {
     lock_files(&mut vault, journal, source)
 }
 
-fn resume(source: &Path, root: &Path) -> Result<()> {
+fn resume(source: &Path, root: &Path) -> Result<Outcome> {
     let password = prompt::password()?;
     let mut vault = Vault::open(root, password.as_bytes())?;
     let state = journal::read(root, vault.key())?.unwrap_or_default();
@@ -260,7 +273,7 @@ fn resume(source: &Path, root: &Path) -> Result<()> {
     lock_files(&mut vault, journal, source)
 }
 
-fn lock_files(vault: &mut Vault, journal: Journal, source: &Path) -> Result<()> {
+fn lock_files(vault: &mut Vault, journal: Journal, source: &Path) -> Result<Outcome> {
     let root = vault.root.clone();
     let (files, folders) = move_files(vault, journal, source).context(
         "the lock stopped partway. Every file is either still in the folder or verified in \
@@ -274,7 +287,11 @@ fn lock_files(vault: &mut Vault, journal: Journal, source: &Path) -> Result<()> 
         root.display()
     );
     crate::vaults::remember(&root);
-    Ok(())
+    Ok(Outcome::Locked {
+        files,
+        folders,
+        vault: root,
+    })
 }
 
 fn move_files(vault: &mut Vault, mut journal: Journal, source: &Path) -> Result<(usize, usize)> {

@@ -7,8 +7,8 @@
 //!
 //! - `Software\Classes\Directory\shell\Lockbox.Lock` and `…\Lockbox.Unlock`
 //!   are classic verbs (Windows 11 shows them under **Show more options**).
-//!   Lock runs `lockbox.exe lock --wait-at-end "<folder>"` in a console
-//!   window; Unlock runs `lockbox-tray.exe --unlock "<vault>"` and shows
+//!   Lock runs `lockbox.exe lock --windows "<folder>"`, which asks for the
+//!   password and shows the recovery key in windows; Unlock runs `lockbox-tray.exe --unlock "<vault>"` and shows
 //!   only on folders whose name ends in `.lockbox`.
 //! - `Software\Microsoft\Windows\CurrentVersion\Run`, value `Lockbox`,
 //!   starts `lockbox-tray.exe`.
@@ -56,7 +56,7 @@ fn quoted(path: &Path) -> String {
 
 /// The command each verb runs.
 pub fn lock_command(lockbox: &Path) -> String {
-    format!("{} lock --wait-at-end \"%V\"", quoted(lockbox))
+    format!("{} lock --windows \"%V\"", quoted(lockbox))
 }
 
 pub fn unlock_command(tray: &Path) -> String {
@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(find(UNLOCK_VERB, None), "Unlock with Lockbox");
         assert_eq!(
             find(&format!(r"{LOCK_VERB}\command"), None),
-            format!("\"{}\" lock --wait-at-end \"%V\"", lockbox.display())
+            format!("\"{}\" lock --windows \"%V\"", lockbox.display())
         );
         assert_eq!(
             find(&format!(r"{UNLOCK_VERB}\command"), None),
