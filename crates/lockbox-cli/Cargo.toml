@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 lockbox-core = { path = "../lockbox-core" }
 lockbox-mount = { path = "../lockbox-mount" }
+lockbox-ui = { path = "../lockbox-ui" }
 lockbox-vault = { path = "../lockbox-vault" }
 anyhow = "1"
 clap = { version = "4.5", features = ["derive"] }

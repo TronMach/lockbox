@@ -8,7 +8,8 @@
 //! on a worker thread, which posts its result back to the window.
 #![allow(unsafe_code)]
 
-pub mod dialog;
+/// The password window (shared with `lockbox --windows`).
+pub use lockbox_ui::ask as dialog;
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;

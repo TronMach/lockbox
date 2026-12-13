@@ -15,23 +15,32 @@ recovered. There is no back door.";
 
 /// Shows a new recovery key once and makes sure it was saved: either it's
 /// written to `out` (a file he chose, to print), or he types back two of
-/// the words.
-pub fn show_new_recovery_key(key: &RecoveryKey, out: Option<&Path>, vault: &Path) -> Result<()> {
+/// the words (with `--windows`, clicks them). `avoid` are folders the key
+/// mustn't be saved in from the window (the folder being locked, the
+/// vault).
+pub fn show_new_recovery_key(
+    key: &RecoveryKey,
+    out: Option<&Path>,
+    vault: &Path,
+    avoid: &[&Path],
+) -> Result<()> {
     let words = key.to_words();
     let list: Vec<&str> = words.split(' ').collect();
+    #[cfg(windows)]
+    if out.is_none()
+        && let Some(name) = prompt::in_windows()
+    {
+        return in_windows(name, &words, &list, vault, avoid);
+    }
+    #[cfg(not(windows))]
+    let _ = avoid;
     if let Some(out) = out {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(out)
             .with_context(|| format!("can't create {} (it mustn't exist yet)", out.display()))?;
-        let text = format!(
-            "Lockbox recovery key for the vault at {}\n\n{}\n\n{NO_BACK_DOOR}\n\
-             Anyone with these words can open the vault, so keep them somewhere safe.\n",
-            vault.display(),
-            words.as_str()
-        );
-        file.write_all(text.as_bytes())?;
+        file.write_all(file_text(vault, &words).as_bytes())?;
         file.sync_all()?;
         eprintln!(
             "The recovery key is in {}. Print it or copy it somewhere safe, then delete that \
@@ -72,6 +81,50 @@ pub fn show_new_recovery_key(key: &RecoveryKey, out: Option<&Path>, vault: &Path
     Ok(())
 }
 
+/// What a saved recovery key file says.
+fn file_text(vault: &Path, words: &str) -> String {
+    format!(
+        "Lockbox recovery key for the vault at {}\n\n{words}\n\n{NO_BACK_DOOR}\n\
+         Anyone with these words can open the vault, so keep them somewhere safe.\n",
+        vault.display()
+    )
+}
+
+/// The recovery key in windows: the words with Save and Copy, then two
+/// words to click.
+#[cfg(windows)]
+fn in_windows(name: &str, words: &str, list: &[&str], vault: &Path, avoid: &[&Path]) -> Result<()> {
+    use lockbox_ui::recovery;
+    let text = zeroize::Zeroizing::new(file_text(vault, words));
+    let file_name = format!("{name} recovery key.txt");
+    let can_save_at = |path: &Path| -> std::result::Result<(), String> {
+        let path = crate::fsutil::absolute(path).map_err(|e| format!("{e:#}"))?;
+        for folder in avoid {
+            if crate::fsutil::is_within(&path, folder) {
+                return Err(format!(
+                    "That's inside {}, which Lockbox is locking, so the key would be locked \
+                     away too. Choose somewhere else.",
+                    folder.display()
+                ));
+            }
+        }
+        Ok(())
+    };
+    let key = recovery::NewKey {
+        name,
+        words: list,
+        file_name: &file_name,
+        file_text: &text,
+        can_save_at: &can_save_at,
+    };
+    let mut random = |below: usize| getrandom::u32().map_or(0, |n| n as usize % below.max(1));
+    if recovery::show_and_check(&key, &mut random) {
+        Ok(())
+    } else {
+        Err(prompt::Cancelled.into())
+    }
+}
+
 /// A random word position, different from `not`.
 fn random_index(not: Option<usize>) -> Result<usize> {
     loop {
@@ -108,7 +161,7 @@ pub fn recover(path: &Path, new_recovery_key: bool, out: Option<&Path>) -> Resul
     header.set_password(&key, new.as_bytes(), kdf)?;
     if new_recovery_key {
         let fresh = RecoveryKey::generate()?;
-        show_new_recovery_key(&fresh, out, &root)?;
+        show_new_recovery_key(&fresh, out, &root, &[&root])?;
         header.set_recovery_key(&key, &fresh)?;
     }
     vault::write_header(&root, &header, new.as_bytes())?;

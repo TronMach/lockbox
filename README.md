@@ -33,7 +33,8 @@ lockbox menu add                      Lock / Unlock with Lockbox on folders' rig
 | `crates/lockbox-cli` | The `lockbox` command-line tool | 3 |
 | `crates/lockbox-vault` | Vault layout on disk, the crash-safe journal, settings, the vault list and the right-click menu's registry values | 3, 7, 8 |
 | `crates/lockbox-mount` | WinFsp mount of an unlocked vault | 4, 5 |
-| `crates/lockbox-tray` | Tray app, password window, auto-lock, Unlock with Lockbox | 7, 8 |
+| `crates/lockbox-tray` | Tray app, auto-lock, Unlock with Lockbox | 7, 8 |
+| `crates/lockbox-ui` | The windows: passwords (with Show password), a new vault's recovery key, outcomes | 7, 8 |
 | `packaging/windows`, `tools/package.ps1` | The installer (Inno Setup) | 8 |
 
 ## Building

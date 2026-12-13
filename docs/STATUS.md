@@ -264,7 +264,7 @@ Tests: `lockbox-vault` config tests (list format, edits, paths compared without 
 
 **Right-click menu** (`lockbox-vault/src/shell.rs`, `lockbox menu add | remove | status`): two classic Explorer verbs under `HKCU\Software\Classes\Directory\shell`, so no administrator. On Windows 11 they're under "Show more options" (the first-level menu needs a packaged app with a COM handler; not worth it for now).
 
-- **Lock with Lockbox** (`Lockbox.Lock`), on every folder: runs `"<lockbox.exe>" lock --wait-at-end "%V"` in a console window. That's the same tested lock as the command line (new password twice, the recovery key shown and two of its words typed back, crash-safe journal); `--wait-at-end` keeps the window open with "Press Enter to close this window." so the outcome, or the error, can be read. On an open vault it closes it, as `lockbox lock <vault>` does.
+- **Lock with Lockbox** (`Lockbox.Lock`), on every folder: runs `"<lockbox.exe>" lock --windows "%V"` (the Lock window, below; it ran `lock --wait-at-end` in a console until 2026-12-13). On an open vault it closes it, as `lockbox lock <vault>` does.
 - **Unlock with Lockbox** (`Lockbox.Unlock`), only on folders ending in `.lockbox` (`AppliesTo` = `System.ItemName:~>".lockbox"`): runs `"<lockbox-tray.exe>" --unlock "%V"`. If the tray is running, the new process hands the path over (`WM_COPYDATA` to the tray's window, after `AllowSetForegroundWindow` so the password window can come to the front) and ends; otherwise it becomes the tray and unlocks. The tray adds the vault to its list if it isn't there, asks for the password, and for a vault that's already open shows its files instead.
 - Both are single-folder (`MultiSelectModel=Single`). `lockbox menu add` writes the commands for the `lockbox.exe` it runs and the `lockbox-tray.exe` beside it (it refuses without the tray); `status` says `off`, `on: …` or `on, for another copy of Lockbox: …` (a build folder versus the install). `LOCKBOX_REGISTRY_ROOT` moves everything under a test key, which the tests use so they never touch the real menu.
 
@@ -281,18 +281,35 @@ Tests: `lockbox-vault` config tests (list format, edits, paths compared without 
 
 **Decisions:**
 
-- The Lock verb uses the command line in a console rather than a tray window: locking a folder needs the new password twice and the recovery key written down and checked, and the console flow already does all of that and is tested; a window for it can come later.
+- The Lock verb first used the command line in a console; JohnMark found typing passwords he couldn't see, and typing back recovery words, hard with his eye tracker, so it now uses windows (below).
 - Per-user install, not Program Files: the menu and the `Run` value are per-user anyway, and an elevated install could write them for the administrator's account instead of the person's.
 - Inno Setup 6, as OpenBook's Windows packages use; WiX would need an MSI chain for WinFsp's MSI.
 
 Tests: `shell.rs` unit tests (the commands quote paths; compared without case); `lockbox-tray` unit tests for "Unlock with Lockbox" (adds an unlisted vault, asks, shows an open one, refuses a non-vault) and the Start when I sign in tick; on Windows, `menu.rs` (add refuses without the tray; add writes every value; status sees another copy; remove twice; `lock --wait-at-end` waits after both a failure and a real lock) and `tray.rs` (`--unlock` argument parsing; the tick writes and removes the `Run` value under a test key; a path handed over by `WM_COPYDATA` is added, asked and opened through WinFsp, then shown when open, and a non-vault gives a notice). A new CI job, **Installer (Windows)**, builds the setup on a runner without WinFsp and runs `tools/test-install.ps1`: silent install with both choices, the files and registry values, WinFsp installed by Setup, a vault locked and opened with the installed programs, the Unlock command handing over to the running tray (its password window opens), Setup refusing while the tray runs, an update without start-at-sign-in, and uninstalling (everything gone except WinFsp and the vault). The setup and the logs are kept as the job's artifact.
+
+### Lock window (2026-12-13)
+
+JohnMark tried Lock with Lockbox in the console: typing a password he couldn't see was hard, and "type word number 7" read as asking for the number. So right-click Lock now asks in windows.
+
+**`lockbox lock --windows <folder>`** (the menu's command): the same lock (`lock.rs`, crash-safe journal), with every question in a window (`prompt.rs` switches when `--windows` is on) and the outcome in a window at the end:
+
+1. **New password** (`lockbox-ui/src/win/password.rs`): two boxes and a **Show password** tick box that shows both. OK only closes it once both match and aren't empty; otherwise a red line says what to fix.
+2. **Recovery key** (`recovery.rs`): the 24 words numbered in a large font, **Save to a file...** (Windows' Save As; refused inside the folder being locked or the vault, where the key would be locked away), **Copy** (marked to stay out of Windows' clipboard history and cloud clipboard), Next and Cancel.
+3. **Two checks**: "Which is word number N of your recovery key?" with four words from the key as big buttons. A wrong click says so in red and stays; **Show the key again** goes back to the words.
+4. **The outcome** (`notice.rs`): "Locked" with the counts and how to open it, or "Lockbox couldn't finish" with the error, until OK. Cancelling any window stops with nothing changed and shows nothing more.
+
+The console still opens beside them (lockbox.exe is a console program) and closes when it's done. Asking for an existing password (finishing an interrupted lock) or an existing recovery key also uses windows.
+
+**`crates/lockbox-ui`**: the windows, shared by the tray and `lockbox`. Everything is sized from Windows' message font a quarter larger, with buttons 2.5 lines high, for the eye tracker. The tray's password window moved here and gained Show password too. `remote.rs` finds these windows from another process and fills them in, for tests.
+
+Tests: `choices.rs` unit tests (the right word is offered exactly once among four different words, in a varying place; repeated words are never wrong answers); on Windows, `lockbox-ui/tests/windows.rs` (each window shown and filled in: Show password, both password boxes, the key's 24 numbered words, Show the key again, cancelling, the notice) and `lockbox-cli/tests/lock_windows.rs` (the real `lockbox lock --windows` driven from the test process: empty and different passwords refused, the words read off the window, a wrong word refused, the vault then opened with the password and with the recovery key, and its files back the same; cancelling at the password or the key changes nothing; an error shows in a window).
 
 ## Next: milestone 9, moving real files
 
 **First, a few checks on JohnMark's PC** (about 10 minutes; nothing uses Win+L or needs the PC on overnight):
 
 1. Get the setup: from the PR's CI run, Artifacts, `lockbox-setup` (or build it: `powershell -File tools/package.ps1`). If the tray is running, Exit it first. Run `Lockbox-Setup-0.1.0.exe`; SmartScreen may warn, since it isn't signed. WinFsp 2.2 is already on his PC, so no administrator question should come up.
-2. Right-click a small test folder (File Explorer, Show more options): Lock with Lockbox. Type a password twice, type back the two recovery words, read the result, press Enter.
+2. Right-click a small test folder (File Explorer, Show more options): Lock with Lockbox. Choose a password (Show password helps), save or copy the recovery key, click the two words it asks for, and read the result.
 3. Right-click the new `.lockbox` folder: Unlock with Lockbox should be there (and not on ordinary folders). Type the password; it opens on a drive letter. Right-click it again with it open: its files are shown.
 4. In the tray's menu, untick and tick Start when I sign in. Optional: sign out and back in (Start, his name, Sign out), and check the shield comes back.
 5. Say if the right-click items, the console window or the password window read badly at his screen's scaling.

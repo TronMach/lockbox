@@ -104,7 +104,7 @@ try {
     $status = (& $lockbox menu status | Out-String).Trim()
     Check ($status.StartsWith('on: ')) "lockbox menu status: $status"
     Check ((Get-RegValue "$Classes\Lockbox.Lock" '(default)') -eq 'Lock with Lockbox') 'Lock label'
-    Check ((Get-RegValue "$Classes\Lockbox.Lock\command" '(default)') -eq "`"$lockbox`" lock --wait-at-end `"%V`"") 'Lock command'
+    Check ((Get-RegValue "$Classes\Lockbox.Lock\command" '(default)') -eq "`"$lockbox`" lock --windows `"%V`"") 'Lock command'
     Check ((Get-RegValue "$Classes\Lockbox.Unlock\command" '(default)') -eq "`"$trayExe`" --unlock `"%V`"") 'Unlock command'
     Check ((Get-RegValue "$Classes\Lockbox.Unlock" 'AppliesTo') -eq 'System.ItemName:~>".lockbox"') 'Unlock only on vaults'
     Check ((Get-RegValue $RunKey 'Lockbox') -eq "`"$trayExe`"") 'tray starts at sign-in'

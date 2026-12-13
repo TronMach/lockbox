@@ -69,9 +69,14 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         recovery_key_out: Option<PathBuf>,
         /// Wait for Enter before exiting, so a window opened for this
-        /// command stays open (the right-click menu uses it).
+        /// command stays open.
         #[arg(long)]
         wait_at_end: bool,
+        /// Ask for the password and show the recovery key in windows,
+        /// with Show password, Save to a file and Copy, and show the
+        /// outcome in a window (Windows; the right-click menu uses it).
+        #[arg(long, conflicts_with = "wait_at_end")]
+        windows: bool,
     },
     /// Open a vault on a drive letter or where its folder was (needs
     /// WinFsp), or with --extract, decrypt it back into a normal folder.
@@ -167,20 +172,20 @@ enum VaultsCommand {
     },
 }
 
-fn run(cli: Cli) -> Result<bool> {
+fn run(cli: Cli, locked: &mut Option<lock::Outcome>) -> Result<bool> {
     match cli.command {
         Command::Lock {
             folder,
             vault,
             use_recovery_key,
             recovery_key_out,
-            wait_at_end: _,
+            ..
         } => {
             let choice = lock::RecoveryChoice {
                 reuse: use_recovery_key,
                 out: recovery_key_out.as_deref(),
             };
-            lock::run(&folder, vault.as_deref(), &choice)?;
+            *locked = Some(lock::run(&folder, vault.as_deref(), &choice)?);
         }
         Command::Unlock {
             vault,
@@ -226,7 +231,31 @@ fn main() -> ExitCode {
             ..
         }
     );
-    let code = match run(cli) {
+    let windows = match &cli.command {
+        Command::Lock {
+            windows: true,
+            folder,
+            ..
+        } => Some(name_of(folder)),
+        _ => None,
+    };
+    #[cfg(windows)]
+    if let Some(name) = &windows {
+        prompt::use_windows(name);
+    }
+    #[cfg(not(windows))]
+    if windows.is_some() {
+        eprintln!("lockbox: --windows needs Windows");
+        return ExitCode::FAILURE;
+    }
+
+    let mut locked = None;
+    let result = run(cli, &mut locked);
+    #[cfg(windows)]
+    if let Some(name) = &windows {
+        show_outcome(name, &result, locked.as_ref());
+    }
+    let code = match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
         Err(e) => {
@@ -243,4 +272,48 @@ fn main() -> ExitCode {
         let _ = std::io::stdin().read_line(&mut line);
     }
     code
+}
+
+/// A folder's or vault's name for windows' titles ("Taxes"), or the whole
+/// path when it has none (a drive).
+fn name_of(path: &std::path::Path) -> String {
+    match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => path.display().to_string(),
+    }
+}
+
+/// With `--windows`, the outcome in a window that stays until OK. A
+/// cancelled window shows nothing more.
+#[cfg(windows)]
+fn show_outcome(name: &str, result: &Result<bool>, locked: Option<&lock::Outcome>) {
+    use lockbox_ui::notice::notice;
+    let title = prompt::window_title(name);
+    match (result, locked) {
+        (Err(e), _) if e.chain().any(|c| c.is::<prompt::Cancelled>()) => {}
+        (Err(e), _) => notice(&title, "Lockbox couldn't finish", &format!("{e:#}")),
+        (
+            Ok(_),
+            Some(lock::Outcome::Locked {
+                files,
+                folders,
+                vault,
+            }),
+        ) => notice(
+            &title,
+            "Locked",
+            &format!(
+                "{files} files and {folders} folders are now in the vault {}.\n\nTo open it, \
+                 right-click it and choose Unlock with Lockbox (on Windows 11, under Show more \
+                 options).",
+                vault.display()
+            ),
+        ),
+        (Ok(_), Some(lock::Outcome::Closed(vault))) => notice(
+            &title,
+            "Locked",
+            &format!("Closed the open vault {}.", vault.display()),
+        ),
+        (Ok(_), None) => {}
+    }
 }

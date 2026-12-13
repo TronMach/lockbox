@@ -660,6 +660,7 @@ dependencies = [
  "lockbox-core",
  "lockbox-mount",
  "lockbox-tray",
+ "lockbox-ui",
  "lockbox-vault",
  "rpassword",
  "sha2",
@@ -705,7 +706,17 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "lockbox-mount",
+ "lockbox-ui",
  "lockbox-vault",
+ "tempfile",
+ "windows-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "lockbox-ui"
+version = "0.1.0"
+dependencies = [
  "tempfile",
  "windows-sys",
  "zeroize",
