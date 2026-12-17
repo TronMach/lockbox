@@ -14,7 +14,7 @@ pub const NO_BACK_DOOR: &str = "Without your password or this recovery key, the 
 recovered. There is no back door.";
 
 /// Shows a new recovery key once and makes sure it was saved: either it's
-/// written to `out` (a file he chose, to print), or he types back two of
+/// written to `out` (a file the user chose, to print), or the user types back two of
 /// the words (with `--windows`, clicks them). `avoid` are folders the key
 /// mustn't be saved in from the window (the folder being locked, the
 /// vault).

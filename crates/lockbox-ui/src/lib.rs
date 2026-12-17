@@ -10,7 +10,7 @@
 //!   in, for tests.
 //!
 //! Everything is sized from Windows' message font, a quarter larger, with
-//! big buttons, so it's easy to hit with an eye tracker or a mouse. The
+//! big buttons, so it's easy to hit with any pointing device. The
 //! parts with no Windows code ([`choices`]) are tested everywhere.
 
 pub mod choices;

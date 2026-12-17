@@ -1,21 +1,20 @@
-# Heavy-load gate: the steps for JohnMark's PC
+# Heavy-load gate: the steps for a real PC
 
 Milestone 6's gate (plan.md section 6) must pass before any real files go
 into Lockbox. The parts a CI machine can run are in the "Heavy load
 (Windows)" job (see STATUS.md for what it covers and its results). What's
-left needs his PC, because his PC is where the crashes happened: OpenBook's
+left needs a real PC with a real everyday load: OpenBook's
 own build and tests inside a vault, an overnight soak with locking on a
 timer, and a hard reset in the middle of writes.
 
-Use **test vaults only**. Nothing here touches his real files, and nothing
-should be moved out of File Lock Pro yet (that's milestone 9).
+Use **test vaults only**. Nothing here touches real files, and nothing
+should be moved out of the old folder locker yet (that's milestone 9).
 
 ## 0. Before starting
 
-- [ ] The PC has been restarted since GiliSoft File Lock Pro was uninstalled
-      (its driver, FileLock.sys, was the cause of 7 of the 8 blue screens).
-      Then the 3 leftovers are removed. Run the soak only after that, so a
-      blue screen during the soak points at Lockbox or WinFsp, not GiliSoft.
+- [ ] Any other folder locker that uses a kernel filter driver is uninstalled
+      and the PC restarted. Run the soak only after that, so a blue screen
+      during the soak points at Lockbox or WinFsp.
 - [ ] WinFsp 2.1 (2025) is installed from https://winfsp.dev/rel/ (the
       default "Core" feature is enough).
 - [ ] Rust is installed (`rustup`, stable) and LLVM is installed for
@@ -32,7 +31,7 @@ should be moved out of File Lock Pro yet (that's milestone 9).
       vaults won't be.)
 - [ ] Note the time, so new Event Log entries and dumps are easy to find.
 
-## 1. The CI load test, on his PC (about 30 minutes)
+## 1. The CI load test, on the PC (about 30 minutes)
 
 The same script CI runs: git and a cargo build inside a vault, compared with
 a plain folder, then lock, verify, extract and compare every byte.
@@ -51,7 +50,7 @@ length decides where the boundary falls.
 
     pwsh tools\load-test.ps1 -Lockbox target\release\lockbox.exe -Work C:\LockboxTest\load-folder -Source C:\src\lockbox
 
-## 2. Kill tests and the exerciser, on his PC (about 20 minutes)
+## 2. Kill tests and the exerciser, on the PC (about 20 minutes)
 
     $env:LOCKBOX_REQUIRE_WINFSP = "1"
     $env:LOCKBOX_KILL_ROUNDS = "50"
@@ -65,7 +64,7 @@ repeat it).
 
 ## 3. OpenBook inside a vault (about an hour)
 
-This is the exact load that crashed the PC.
+This is the heaviest everyday load.
 
 1. Make a test vault and open it:
 
@@ -128,7 +127,7 @@ restart it (pause updates for a day).
 
 The kill tests stop `lockbox.exe`; a hard reset also loses whatever Windows
 hadn't written to disk. That needs a virtual machine, so the reset doesn't
-hit his PC. Steps (Windows 11 Pro, Hyper-V enabled):
+hit the PC. Steps (Windows 11 Pro, Hyper-V enabled):
 
 1. Make a VM from Microsoft's Windows development image (Hyper-V Manager,
    Quick Create), with a checkpoint-free disk of 80 GB.

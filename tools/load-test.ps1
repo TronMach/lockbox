@@ -25,7 +25,7 @@ Fails on any difference, any problem the mount reported, or any lockbox
 error. Writes a timing table to the console and, in GitHub Actions, to the
 job summary.
 
-Used by CI (the "Heavy load" job) and by docs/load-test.md on JohnMark's PC.
+Used by CI (the "Heavy load" job) and by docs/load-test.md on a real PC.
 
 .EXAMPLE
 pwsh tools/load-test.ps1 -Lockbox target\release\lockbox.exe -Work D:\lbload -Source .
