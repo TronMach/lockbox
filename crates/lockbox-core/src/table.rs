@@ -81,10 +81,7 @@ impl ChunkTable {
         if count != chunk_count(size) || tags_len as u64 != count.saturating_mul(TAG_LEN as u64) {
             return Err(Error::Tampered);
         }
-        let tags = body[FIXED_LEN..]
-            .chunks_exact(TAG_LEN)
-            .map(|t| t.try_into().expect("16 bytes"))
-            .collect();
+        let tags = body[FIXED_LEN..].as_chunks::<TAG_LEN>().0.to_vec();
         Ok(Self {
             file_id: *file_id,
             size,
