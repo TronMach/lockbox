@@ -9,6 +9,9 @@
 //!
 //! It also rolls back an unfinished lock: the files already in the vault go
 //! back to the original folder, beside the ones the lock hadn't reached.
+//!
+//! A vault that holds one locked file puts that file back where it was (or
+//! at `--to`, which is then the file's new path).
 
 use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
@@ -70,7 +73,10 @@ pub fn run(path: &Path, to: Option<&Path>) -> Result<()> {
     let password = prompt::password()?;
     let mut vault = Vault::open(&root, password.as_bytes())?;
     drop(password);
+    finish_saves(&vault);
     let state = journal::read(&root, vault.key())?.unwrap_or_default();
+    // Once every file is out (`cleanup`), the info file may be gone already.
+    let is_file = !state.cleanup && vault.read_original()?.is_file;
 
     let check_to = |p: &Path| -> Result<()> {
         match &to {
@@ -90,6 +96,12 @@ pub fn run(path: &Path, to: Option<&Path>) -> Result<()> {
             };
             // A crashed mount can leave a link folder where the files go.
             lockbox_mount::remove_stale_mount_point(&target)?;
+            if is_file && target.exists() {
+                bail!(
+                    "{} already exists; nothing was changed. Choose another place with --to",
+                    target.display()
+                );
+            }
             if target.exists() {
                 let empty = target.is_dir() && fs::read_dir(&target)?.next().is_none();
                 if !empty {
@@ -121,13 +133,14 @@ pub fn run(path: &Path, to: Option<&Path>) -> Result<()> {
     if start {
         journal.append(Record::Extract(target.clone()))?;
     }
-    let counts = extract_all(&mut vault, &mut journal, &target).context(
+    let counts = extract_all(&mut vault, &mut journal, &target, is_file).context(
         "the unlock stopped partway. Every file is either in the vault or verified in the \
          unlocked folder. Fix the problem and run the same command again to finish",
     )?;
     remove_vault(&vault.root, journal)?;
     crate::vaults::forget(&root);
     match counts {
+        Some(_) if is_file => println!("Unlocked {} and removed the vault.", target.display()),
         Some(c) => println!(
             "Unlocked {} files and {} folders into {} and removed the vault.",
             c.files,
@@ -143,14 +156,23 @@ pub fn run(path: &Path, to: Option<&Path>) -> Result<()> {
 }
 
 /// Moves every file out. `None` if an earlier run already had.
-fn extract_all(vault: &mut Vault, journal: &mut Journal, target: &Path) -> Result<Option<Counts>> {
+fn extract_all(
+    vault: &mut Vault,
+    journal: &mut Journal,
+    target: &Path,
+    is_file: bool,
+) -> Result<Option<Counts>> {
     let mut counts = Counts::default();
     if journal.state.cleanup {
         return Ok(None);
     }
-    fs::create_dir_all(target).with_context(|| format!("can't create {}", target.display()))?;
-    crash_point();
-    extract_folder(vault, journal, &DirId::ROOT, target, "", &mut counts)?;
+    if is_file {
+        extract_single(vault, journal, target, &mut counts)?;
+    } else {
+        fs::create_dir_all(target).with_context(|| format!("can't create {}", target.display()))?;
+        crash_point();
+        extract_folder(vault, journal, &DirId::ROOT, target, "", &mut counts)?;
+    }
 
     // Every file is out. Check nothing was missed before deleting the vault.
     for dir in vault.all_storage_dirs()? {
@@ -170,6 +192,34 @@ fn extract_all(vault: &mut Vault, journal: &mut Journal, target: &Path) -> Resul
     }
     journal.append(Record::Cleanup)?;
     Ok(Some(counts))
+}
+
+/// A vault that holds one file: puts it at `target`. The vault's top
+/// folder has just that file, or nothing once an earlier run moved it.
+fn extract_single(
+    vault: &mut Vault,
+    journal: &mut Journal,
+    target: &Path,
+    counts: &mut Counts,
+) -> Result<()> {
+    let entries = vault.list(&DirId::ROOT)?;
+    if entries.len() > 1 || entries.iter().any(|e| e.kind != Kind::File) {
+        bail!("this vault should hold one file but holds more; run `lockbox verify`");
+    }
+    let Some(entry) = entries.first() else {
+        return Ok(());
+    };
+    let name = entry
+        .name
+        .as_ref()
+        .map_err(|why| anyhow!("the vault's file is damaged: {why}. Run `lockbox verify`"))?;
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("can't create {}", parent.display()))?;
+    }
+    let rel = name.clone();
+    extract_file(vault, journal, entry, target, &rel)?;
+    counts.files += 1;
+    Ok(())
 }
 
 fn extract_folder(
@@ -319,6 +369,12 @@ fn remove_vault(root: &Path, journal: Journal) -> Result<()> {
         fs::remove_dir_all(&dirs).with_context(|| format!("can't remove {}", dirs.display()))?;
         crash_point();
     }
+    let tables = lockbox_vault::updates::tables_dir(root);
+    if tables.exists() {
+        fs::remove_dir_all(&tables)
+            .with_context(|| format!("can't remove {}", tables.display()))?;
+        crash_point();
+    }
     fsutil::remove_file(&root.join(vault::INFO_FILE))?;
     crash_point();
     fsutil::remove_file(&root.join(vault::HEADER_FILE))?;
@@ -335,4 +391,19 @@ fn remove_vault(root: &Path, journal: Journal) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Finishes the saves of big files a crash stopped partway, so every file
+/// reads as its last saved version. Only while the vault isn't open.
+pub fn finish_saves(vault: &Vault) {
+    let done = lockbox_vault::updates::recover(&vault.root, vault.key());
+    if done.finished > 0 {
+        eprintln!(
+            "Finished {} save(s) that an earlier crash stopped partway.",
+            done.finished
+        );
+    }
+    for problem in done.problems {
+        eprintln!("Warning: {problem}");
+    }
 }

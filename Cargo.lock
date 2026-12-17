@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "lockbox-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -670,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "lockbox-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes-siv",
  "argon2",
@@ -686,8 +686,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lockbox-menu"
+version = "0.2.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "lockbox-mount"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "getrandom",
@@ -702,12 +710,13 @@ dependencies = [
 
 [[package]]
 name = "lockbox-tray"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "lockbox-mount",
  "lockbox-ui",
  "lockbox-vault",
+ "sha2",
  "tempfile",
  "windows-sys",
  "zeroize",
@@ -715,7 +724,7 @@ dependencies = [
 
 [[package]]
 name = "lockbox-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tempfile",
  "windows-sys",
@@ -724,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "lockbox-vault"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "lockbox-core",

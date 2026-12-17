@@ -492,6 +492,9 @@ pub struct Mount {
     host: FileSystemHost<LockboxFs>,
     fs: Arc<VaultFs>,
     mount_point: String,
+    /// The drive letter's claim, held while mounted (dropped after the
+    /// host, which unmounts).
+    _claim: Option<win::DriveClaim>,
 }
 
 static LOADED: Once = Once::new();
@@ -514,17 +517,24 @@ impl Mount {
     /// left there by a crash is removed first).
     pub fn new(fs: VaultFs, at: MountAt) -> Result<Self> {
         init_winfsp()?;
+        let mut claim = None;
         let mount_point = match at {
             MountAt::Drive(Some(d)) => {
                 let d = d.to_ascii_uppercase();
                 if win::drive_in_use(d) {
                     bail!("drive {d}: is already in use; choose another with --drive");
                 }
+                claim = Some(win::claim_drive(d).ok_or_else(|| {
+                    anyhow!(
+                        "drive {d}: is being used by another vault; choose another with --drive"
+                    )
+                })?);
                 format!("{d}:")
             }
             MountAt::Drive(None) => {
-                let letter = win::free_drive_letter()
+                let (letter, held) = win::claim_free_drive()
                     .ok_or_else(|| anyhow!("no drive letter from D: to Z: is free"))?;
+                claim = Some(held);
                 format!("{letter}:")
             }
             MountAt::Folder(path) => {
@@ -585,6 +595,7 @@ impl Mount {
             host,
             fs,
             mount_point,
+            _claim: claim,
         })
     }
 
@@ -608,6 +619,6 @@ impl Drop for Mount {
         // then save whatever programs left unsaved.
         self.host.unmount();
         self.host.stop();
-        self.fs.flush_all();
+        self.fs.save_before_closing();
     }
 }

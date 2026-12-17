@@ -14,6 +14,7 @@ pub(crate) mod label {
     pub const NAMES: &[u8] = b"lockbox v1 names";
     pub const DIR_PATHS: &[u8] = b"lockbox v1 dir paths";
     pub const FILE: &[u8] = b"lockbox v1 file";
+    pub const CHUNK_TABLE: &[u8] = b"lockbox v1 chunk table";
     pub const RECOVERY_WRAP: &[u8] = b"lockbox v1 recovery wrap";
 }
 

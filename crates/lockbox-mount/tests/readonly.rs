@@ -304,9 +304,17 @@ fn nothing_plain_is_visible_in_the_vault_folder() {
     }
     let mut names = Vec::new();
     walk(&tv.root, &mut names);
-    assert!(
-        !names
-            .iter()
-            .any(|n| n.contains("hello") || n.contains("sub"))
-    );
+    // Every name the vault holds, file or folder. Names on disk are random
+    // lower-case base32, so a short word like "sub" can turn up inside one
+    // by chance: compare whole names, not pieces of them.
+    let plain: Vec<String> = tv
+        .files
+        .keys()
+        .chain(&tv.folders)
+        .flat_map(|rel| rel.split('/'))
+        .map(str::to_lowercase)
+        .collect();
+    for name in &names {
+        assert!(!plain.contains(&name.to_lowercase()), "{name}");
+    }
 }

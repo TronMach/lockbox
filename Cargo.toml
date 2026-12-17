@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/lockbox-core",
     "crates/lockbox-cli",
+    "crates/lockbox-menu",
     "crates/lockbox-mount",
     "crates/lockbox-tray",
     "crates/lockbox-ui",
@@ -12,7 +13,7 @@ members = [
 exclude = ["crates/lockbox-core/fuzz"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-or-later"

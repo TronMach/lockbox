@@ -13,11 +13,12 @@ use std::time::Duration;
 
 use anyhow::Result;
 use lockbox_vault::config::{OpenAt, VaultEntry, VaultList};
-use lockbox_vault::vault;
+use lockbox_vault::{fsutil, vault, volume};
 use zeroize::Zeroizing;
 
 use crate::opener::OpenError;
 use crate::settings::{IDLE_CHOICES, TraySettings};
+use crate::update::{Release, UpdateState, Version};
 
 /// A vault's state as the tray sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +46,8 @@ pub struct VaultView {
     /// Opened as part of "Unlock all", so a wrong password is a notice
     /// rather than another password window.
     in_batch: bool,
+    /// Being locked because Windows asked to remove its drive.
+    for_removal: bool,
 }
 
 /// What the Windows layer should do.
@@ -67,7 +70,8 @@ pub enum Action {
     /// Close the vault on a worker thread (`opener::close`), then call
     /// [`App::close_finished`].
     Close { vault: PathBuf },
-    /// Show this folder or drive in Explorer.
+    /// Show this folder or drive in Explorer, or open this file in its
+    /// program (a vault that holds one file).
     ShowFolder(String),
     /// Ask for the path of a vault to add, then call [`App::add_vault`].
     AskVaultPath { problem: Option<String> },
@@ -76,6 +80,16 @@ pub enum Action {
     /// Start the tray when the user signs in (`true`), or stop doing so;
     /// then call [`App::start_at_sign_in_changed`].
     SetStartAtSignIn(bool),
+    /// Read the newest release's `latest.txt` on a worker thread, then
+    /// call [`App::update_checked`].
+    CheckForUpdate,
+    /// Download this release's setup and check its SHA-256 on a worker
+    /// thread, then call [`App::update_downloaded`].
+    DownloadUpdate(Release),
+    /// Every vault is locked: start this release's downloaded setup and
+    /// exit (the setup waits for the tray to end, then starts the new
+    /// one). Call [`App::install_failed`] if it can't start.
+    InstallUpdate(Release),
     /// Every vault is closed and the app was asked to exit.
     Quit,
 }
@@ -89,6 +103,7 @@ pub enum Trigger {
     Sleep,
     Idle,
     Exit,
+    Update,
 }
 
 /// A menu command. Its id is what the menu returns.
@@ -107,6 +122,9 @@ pub enum Command {
     ToggleSleep,
     SetIdle(u32),
     ToggleStartAtSignIn,
+    CheckForUpdates,
+    UpdateNow,
+    ToggleUpdateAutomatically,
     Exit,
 }
 
@@ -127,6 +145,9 @@ impl Command {
             Command::ToggleSleep => 5,
             Command::Exit => 6,
             Command::ToggleStartAtSignIn => 7,
+            Command::CheckForUpdates => 8,
+            Command::UpdateNow => 9,
+            Command::ToggleUpdateAutomatically => 10,
             Command::SetIdle(m) => IDLE_BASE + m,
             Command::Unlock(i) => v(i, 0),
             Command::Lock(i) => v(i, 1),
@@ -147,6 +168,9 @@ impl Command {
             5 => Command::ToggleSleep,
             6 => Command::Exit,
             7 => Command::ToggleStartAtSignIn,
+            8 => Command::CheckForUpdates,
+            9 => Command::UpdateNow,
+            10 => Command::ToggleUpdateAutomatically,
             id if (IDLE_BASE..IDLE_BASE + 24 * 60 + 1).contains(&id) => {
                 Command::SetIdle(id - IDLE_BASE)
             }
@@ -211,6 +235,21 @@ pub trait Probe {
     fn exists(&self, vault: &Path) -> bool;
     /// Whether the vault at `vault` is open in a running `lockbox`.
     fn is_mounted(&self, vault: &Path) -> bool;
+    /// The serial number of the drive `path` is on.
+    fn volume_serial(&self, path: &Path) -> Option<u32> {
+        let _ = path;
+        None
+    }
+    /// The vaults at the top of the drive whose root is `root`.
+    fn vaults_at(&self, root: &Path) -> Vec<PathBuf> {
+        let _ = root;
+        Vec::new()
+    }
+    /// The root of the drive `path` is on, worked out from the path alone
+    /// (its drive may not be connected).
+    fn drive_root(&self, path: &Path) -> Option<PathBuf> {
+        volume::root_of(path)
+    }
 }
 
 /// The real disk and the real mounts.
@@ -222,6 +261,25 @@ impl Probe for SystemProbe {
     }
     fn is_mounted(&self, vault: &Path) -> bool {
         lockbox_mount::is_mounted(vault)
+    }
+    fn volume_serial(&self, path: &Path) -> Option<u32> {
+        volume::info(path).map(|v| v.serial)
+    }
+    fn vaults_at(&self, root: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        let mut found: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("lockbox"))
+                    && self.exists(p)
+            })
+            .collect();
+        found.sort();
+        found
     }
 }
 
@@ -257,6 +315,21 @@ pub struct App {
     /// Whether the tray starts when the user signs in; `None` hides the
     /// menu line (not known, or not this system's business).
     pub start_at_sign_in: Option<bool>,
+    /// This program's version.
+    pub version: Version,
+    /// Whether this tray can update itself (the menu's update lines).
+    pub updates: bool,
+    /// Where updating stands.
+    pub update: UpdateState,
+    /// The check under way was started by the timer, not the menu.
+    check_automatic: bool,
+    /// Install the update as soon as it has downloaded ("Update now").
+    install_when_downloaded: bool,
+    /// Locking every vault in order to install the update.
+    installing: bool,
+    /// Vaults that vanished while open (their drive was pulled out), for
+    /// [`App::take_lost`].
+    lost: Vec<String>,
 }
 
 impl App {
@@ -284,6 +357,13 @@ impl App {
             quitting: false,
             hotkey_problem: None,
             start_at_sign_in: None,
+            version: Version::this(),
+            updates: false,
+            update: UpdateState::NotChecked,
+            check_automatic: false,
+            install_when_downloaded: false,
+            installing: false,
+            lost: Vec::new(),
         };
         if let Err(e) = app.refresh(probe) {
             notices.push(notice("Lockbox's list of vaults", format!("{e:#}")));
@@ -315,12 +395,16 @@ impl App {
                 state: VaultState::Locked,
                 close_when_open: false,
                 in_batch: false,
+                for_removal: false,
             });
             view.entry = entry;
             view.state = match view.state {
                 s @ (VaultState::Opening | VaultState::Closing) => s,
                 old => {
                     if !probe.exists(&view.entry.path) {
+                        if matches!(old, VaultState::Open(_)) {
+                            self.lost.push(view.entry.display_name());
+                        }
                         VaultState::Missing
                     } else if probe.is_mounted(&view.entry.path) {
                         match old {
@@ -355,10 +439,11 @@ impl App {
             .iter()
             .filter(|v| matches!(v.state, VaultState::Open(_)))
             .count();
+        let v = self.version;
         match open {
-            0 => "Lockbox: all vaults locked".to_string(),
-            1 => "Lockbox: 1 vault open".to_string(),
-            n => format!("Lockbox: {n} vaults open"),
+            0 => format!("Lockbox {v}: all vaults locked"),
+            1 => format!("Lockbox {v}: 1 vault open"),
+            n => format!("Lockbox {v}: {n} vaults open"),
         }
     }
 
@@ -506,6 +591,8 @@ impl App {
             ));
         }
         items.push(MenuItem::Separator);
+        items.extend(self.update_menu());
+        items.push(MenuItem::Separator);
         items.push(item(
             Command::Exit,
             if self.any_open() {
@@ -518,9 +605,68 @@ impl App {
         items
     }
 
+    /// The menu's lines about this version and updating.
+    fn update_menu(&self) -> Vec<MenuItem> {
+        let disabled = |label: String| MenuItem::Item {
+            id: 0,
+            label,
+            enabled: false,
+            checked: false,
+            default: false,
+        };
+        let mut items = Vec::new();
+        let mut version = format!("Lockbox version {}", self.version);
+        if self.updates {
+            let (line, note) = match &self.update {
+                UpdateState::NotChecked => (
+                    item(Command::CheckForUpdates, "Check for updates", true),
+                    None,
+                ),
+                UpdateState::Checking => (disabled("Checking for updates...".into()), None),
+                UpdateState::UpToDate => (
+                    item(Command::CheckForUpdates, "Check for updates", true),
+                    Some("up to date".to_string()),
+                ),
+                UpdateState::Available(r) | UpdateState::Ready(r) => (
+                    item(
+                        Command::UpdateNow,
+                        format!("Update now to {}", r.version),
+                        true,
+                    ),
+                    Some(format!("{} is out", r.version)),
+                ),
+                UpdateState::Downloading(r) => (
+                    disabled(format!("Downloading {}...", r.version)),
+                    Some(format!("{} is out", r.version)),
+                ),
+                UpdateState::Installing(r) => {
+                    (disabled(format!("Updating to {}...", r.version)), None)
+                }
+                UpdateState::Failed(_) => (
+                    item(Command::CheckForUpdates, "Check for updates", true),
+                    Some("couldn't check for updates".to_string()),
+                ),
+            };
+            if let Some(note) = note {
+                version = format!("{version} ({note})");
+            }
+            items.push(line);
+            items.push(check(
+                Command::ToggleUpdateAutomatically,
+                "Update automatically",
+                self.settings.update_automatically,
+            ));
+        }
+        items.push(disabled(version));
+        items
+    }
+
     /// A menu choice.
     pub fn command(&mut self, cmd: Command) -> Vec<Action> {
         let valid = |i: usize| i < self.vaults.len();
+        if self.installing && matches!(cmd, Command::Unlock(_) | Command::UnlockAll) {
+            return vec![];
+        }
         match cmd {
             Command::Unlock(i) if valid(i) && self.vaults[i].state == VaultState::Locked => {
                 vec![Action::AskPassword {
@@ -585,12 +731,177 @@ impl App {
                 Some(on) => vec![Action::SetStartAtSignIn(!on)],
                 None => vec![],
             },
+            Command::CheckForUpdates => self.check_for_updates(false),
+            Command::UpdateNow => match self.update.clone() {
+                UpdateState::Available(r) => {
+                    self.install_when_downloaded = true;
+                    self.update = UpdateState::Downloading(r.clone());
+                    vec![Action::DownloadUpdate(r)]
+                }
+                UpdateState::Ready(_) => self.begin_install(),
+                _ => vec![],
+            },
+            Command::ToggleUpdateAutomatically => {
+                self.settings.update_automatically = !self.settings.update_automatically;
+                self.save_settings()
+            }
             Command::Exit => {
                 self.quitting = true;
                 self.lock_all(Trigger::Exit)
             }
             _ => vec![],
         }
+    }
+
+    /// Checks for a newer Lockbox: from the menu (`automatic` false, which
+    /// reports the answer) or the daily timer (which reports nothing, and
+    /// downloads a newer one if updating automatically is on).
+    pub fn check_for_updates(&mut self, automatic: bool) -> Vec<Action> {
+        if !self.updates {
+            return vec![];
+        }
+        match self.update {
+            UpdateState::NotChecked | UpdateState::UpToDate | UpdateState::Failed(_) => {}
+            // A manual check after a newer one was found checks again (a
+            // still newer one may be out); otherwise one thing at a time.
+            UpdateState::Available(_) if !automatic => {}
+            _ => return vec![],
+        }
+        self.check_automatic = automatic;
+        self.update = UpdateState::Checking;
+        vec![Action::CheckForUpdate]
+    }
+
+    /// The newest release's `latest.txt`, or why it couldn't be read.
+    pub fn update_checked(&mut self, result: Result<Release, String>) -> Vec<Action> {
+        if self.update != UpdateState::Checking {
+            return vec![];
+        }
+        let manual = !self.check_automatic;
+        match result {
+            Ok(r) if r.version > self.version => {
+                if self.settings.update_automatically {
+                    self.update = UpdateState::Downloading(r.clone());
+                    let mut actions = vec![Action::DownloadUpdate(r.clone())];
+                    if manual {
+                        actions.push(notice(
+                            &format!("Lockbox {} is out", r.version),
+                            "Downloading it; it installs when no vault is open, or choose \
+                             Update now on the menu.",
+                        ));
+                    }
+                    actions
+                } else {
+                    self.update = UpdateState::Available(r.clone());
+                    if manual {
+                        vec![notice(
+                            &format!("Lockbox {} is out", r.version),
+                            "Choose Update now on the menu to install it.",
+                        )]
+                    } else {
+                        vec![]
+                    }
+                }
+            }
+            Ok(_) => {
+                self.update = UpdateState::UpToDate;
+                if manual {
+                    vec![notice(
+                        "Lockbox is up to date",
+                        format!("Version {} is the newest.", self.version),
+                    )]
+                } else {
+                    vec![]
+                }
+            }
+            Err(e) => {
+                self.update = UpdateState::Failed(e.clone());
+                if manual {
+                    vec![notice("Couldn't check for updates", e)]
+                } else {
+                    vec![]
+                }
+            }
+        }
+    }
+
+    /// The setup finished downloading and its SHA-256 matched, or why not.
+    pub fn update_downloaded(&mut self, result: Result<(), String>) -> Vec<Action> {
+        let UpdateState::Downloading(r) = self.update.clone() else {
+            return vec![];
+        };
+        match result {
+            Ok(()) => {
+                self.update = UpdateState::Ready(r);
+                if std::mem::take(&mut self.install_when_downloaded) {
+                    self.begin_install()
+                } else {
+                    vec![]
+                }
+            }
+            Err(e) => {
+                self.update = UpdateState::Failed(e.clone());
+                if std::mem::take(&mut self.install_when_downloaded) {
+                    vec![notice("Couldn't download the update", e)]
+                } else {
+                    vec![]
+                }
+            }
+        }
+    }
+
+    /// Called every few seconds: installs a downloaded update by itself
+    /// when updating automatically is on, no vault is open and no window
+    /// (`asking`) is waiting for an answer.
+    pub fn update_tick(&mut self, asking: bool) -> Vec<Action> {
+        let ready = matches!(self.update, UpdateState::Ready(_));
+        if ready
+            && self.settings.update_automatically
+            && !self.installing
+            && !self.quitting
+            && !asking
+            && !self.any_open()
+        {
+            self.begin_install()
+        } else {
+            vec![]
+        }
+    }
+
+    /// Locks every vault, then installs.
+    fn begin_install(&mut self) -> Vec<Action> {
+        let UpdateState::Ready(r) = self.update.clone() else {
+            return vec![];
+        };
+        self.installing = true;
+        self.update = UpdateState::Installing(r);
+        let mut actions = vec![];
+        if self.any_open() {
+            actions.push(notice(
+                "Updating Lockbox",
+                "Locking your vaults first. Lockbox starts again once it has updated.",
+            ));
+        }
+        actions.extend(self.lock_all(Trigger::Update));
+        actions.extend(self.install_if_locked());
+        actions
+    }
+
+    fn install_if_locked(&mut self) -> Vec<Action> {
+        match &self.update {
+            UpdateState::Installing(r) if self.installing && !self.any_open() => {
+                self.installing = false;
+                vec![Action::InstallUpdate(r.clone())]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The setup couldn't be started.
+    pub fn install_failed(&mut self, problem: String) -> Vec<Action> {
+        self.installing = false;
+        self.update = UpdateState::Failed(problem.clone());
+        vec![notice("Lockbox didn't update", problem)]
     }
 
     fn save_settings(&mut self) -> Vec<Action> {
@@ -633,6 +944,9 @@ impl App {
         vaults: &[PathBuf],
         password: Zeroizing<String>,
     ) -> Vec<Action> {
+        if self.installing {
+            return vec![];
+        }
         let password = Arc::new(password);
         let batch = vaults.len() > 1;
         let mut actions = Vec::new();
@@ -666,9 +980,15 @@ impl App {
         let v = &mut self.vaults[i];
         match result {
             Ok(at) => {
-                v.state = VaultState::Open(Some(at));
-                if std::mem::take(&mut v.close_when_open) || self.quitting {
+                v.state = VaultState::Open(Some(at.clone()));
+                if std::mem::take(&mut v.close_when_open) || self.quitting || self.installing {
                     return self.lock_one(i);
+                }
+                // A vault that holds one file opens where that file is
+                // (`Z:\report.pdf`): open the file, as double-clicking it
+                // would, unless several vaults opened at once.
+                if !v.in_batch && Path::new(&at).is_file() {
+                    return vec![Action::ShowFolder(at)];
                 }
                 vec![]
             }
@@ -676,7 +996,12 @@ impl App {
                 v.state = VaultState::Locked;
                 let name = v.entry.display_name();
                 let mut actions = Vec::new();
-                if e.wrong_password && !v.in_batch && !v.close_when_open && !self.quitting {
+                if e.wrong_password
+                    && !v.in_batch
+                    && !v.close_when_open
+                    && !self.quitting
+                    && !self.installing
+                {
                     actions.push(Action::AskPassword {
                         vaults: vec![v.entry.path.clone()],
                         title: format!("Unlock {name}"),
@@ -693,6 +1018,7 @@ impl App {
                 }
                 v.close_when_open = false;
                 actions.extend(self.quit_if_done());
+                actions.extend(self.install_if_locked());
                 actions
             }
         }
@@ -704,8 +1030,17 @@ impl App {
         if let Some(i) = self.index(vault) {
             let v = &mut self.vaults[i];
             match result {
-                Ok(()) => v.state = VaultState::Locked,
+                Ok(()) => {
+                    v.state = VaultState::Locked;
+                    if std::mem::take(&mut v.for_removal) {
+                        actions.push(notice(
+                            &format!("{} is locked", v.entry.display_name()),
+                            "You can remove the drive now.",
+                        ));
+                    }
+                }
                 Err(e) => {
+                    v.for_removal = false;
                     // Still open (the close timed out); show it as open.
                     v.state = VaultState::Open(None);
                     actions.push(notice(
@@ -716,10 +1051,20 @@ impl App {
                         // Don't leave without saying; the vault stays open.
                         self.quitting = false;
                     }
+                    if std::mem::take(&mut self.installing)
+                        && let UpdateState::Installing(r) = self.update.clone()
+                    {
+                        self.update = UpdateState::Ready(r);
+                        actions.push(notice(
+                            "Lockbox didn't update",
+                            "A vault didn't lock. Lock it, then choose Update now again.",
+                        ));
+                    }
                 }
             }
         }
         actions.extend(self.quit_if_done());
+        actions.extend(self.install_if_locked());
         actions
     }
 
@@ -756,6 +1101,150 @@ impl App {
         }
         if trigger == Trigger::Exit {
             actions.extend(self.quit_if_done());
+        }
+        actions
+    }
+
+    /// Vaults being opened, open, or being locked: the ones whose drive
+    /// can't be removed yet.
+    pub fn busy_vaults(&self) -> Vec<PathBuf> {
+        self.vaults
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v.state,
+                    VaultState::Opening | VaultState::Open(_) | VaultState::Closing
+                )
+            })
+            .map(|v| v.entry.path.clone())
+            .collect()
+    }
+
+    /// Windows asks to remove the drive that holds `vault` ("Safely remove"
+    /// or Eject): lock every vault on that drive, saying so when each is
+    /// done.
+    pub fn drive_removing(&mut self, vault: &Path, probe: &dyn Probe) -> Vec<Action> {
+        let Some(root) = probe.drive_root(vault) else {
+            return vec![];
+        };
+        let mut actions = Vec::new();
+        for i in 0..self.vaults.len() {
+            let on_drive = probe
+                .drive_root(&self.vaults[i].entry.path)
+                .is_some_and(|r| fsutil::same_path(&r, &root));
+            if on_drive && self.busy_vaults().contains(&self.vaults[i].entry.path) {
+                self.vaults[i].for_removal = true;
+                actions.extend(self.lock_one(i));
+            }
+        }
+        actions
+    }
+
+    /// A notice for each vault that vanished while it was open since the
+    /// last call: its drive was pulled out without being ejected. The
+    /// vault's own process closes it (`lockbox_mount::mount_and_wait`).
+    pub fn take_lost(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.lost)
+            .into_iter()
+            .map(|name| {
+                notice(
+                    &format!("{name}'s drive was removed"),
+                    format!(
+                        "Lockbox closed {name}. Files you saved are in the vault; a file still \
+                         open in a program may not have been saved. Next time, lock it or eject \
+                         the drive first."
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// Drives were connected (`roots`, like `E:\\`), or the tray just
+    /// started and these are the removable drives already in.
+    ///
+    /// A listed vault that went missing because its USB drive came back
+    /// under another letter moves to the new letter. A vault at the top of
+    /// a new drive that isn't listed yet is added, with a notice, so a USB
+    /// drive with a vault on it opens on any PC with Lockbox.
+    pub fn drives_arrived(&mut self, roots: &[PathBuf], probe: &dyn Probe) -> Vec<Action> {
+        let _ = self.refresh(probe);
+        // Open vaults show up as drives too; they're not new drives.
+        let mounted: Vec<String> = self
+            .vaults
+            .iter()
+            .filter_map(|v| match &v.state {
+                VaultState::Open(Some(at)) => Some(at.to_ascii_uppercase()),
+                _ => None,
+            })
+            .collect();
+        let roots: Vec<&PathBuf> = roots
+            .iter()
+            .filter(|r| {
+                let r = r.to_string_lossy().to_ascii_uppercase();
+                !mounted.iter().any(|m| m.starts_with(&r))
+            })
+            .collect();
+        let mut added = Vec::new();
+        let result = self.edit_list(|list| {
+            let mut changed = false;
+            for root in &roots {
+                let serial = probe.volume_serial(root);
+                // Listed vaults whose drive came back as `root`.
+                for entry in list.entries.iter_mut() {
+                    if probe.exists(&entry.path) {
+                        continue;
+                    }
+                    let Some(rest) = probe
+                        .drive_root(&entry.path)
+                        .and_then(|old| entry.path.strip_prefix(&old).ok().map(Path::to_path_buf))
+                    else {
+                        continue;
+                    };
+                    let moved = root.join(rest);
+                    let same_drive = entry.volume.is_none() || entry.volume == serial;
+                    if same_drive && probe.exists(&moved) {
+                        entry.path = moved;
+                        entry.volume = serial;
+                        changed = true;
+                    }
+                }
+                // New vaults at the top of the drive.
+                for found in probe.vaults_at(root) {
+                    if list.find(&found).is_none() && list.add(&found)? {
+                        if let Some(i) = list.find(&found) {
+                            list.entries[i].volume = serial.or(list.entries[i].volume);
+                        }
+                        added.push((found, root.to_path_buf()));
+                        changed = true;
+                    }
+                }
+            }
+            // Older lists have no serial numbers; note them while the
+            // drives are here.
+            for entry in list.entries.iter_mut() {
+                if entry.volume.is_none() && probe.exists(&entry.path) {
+                    entry.volume = probe.volume_serial(&entry.path);
+                    changed |= entry.volume.is_some();
+                }
+            }
+            Ok(changed)
+        });
+        let mut actions = Vec::new();
+        if let Err(e) = result {
+            actions.push(notice("Couldn't change the list", format!("{e:#}")));
+        }
+        if let Err(e) = self.refresh(probe) {
+            actions.push(notice("Lockbox's list of vaults", format!("{e:#}")));
+        }
+        for (vault, root) in added {
+            let drive = root.to_string_lossy().trim_end_matches('\\').to_string();
+            actions.push(notice(
+                &format!(
+                    "Found {} on drive {drive}",
+                    lockbox_vault::config::display_name(&vault)
+                ),
+                "It's on Lockbox's list now. Unlock it from the Lockbox icon.",
+            ));
         }
         actions
     }
@@ -889,6 +1378,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::HashSet;
+    use std::fs;
 
     /// Fakes the disk and the mounts.
     #[derive(Default)]
@@ -996,6 +1486,23 @@ mod tests {
     }
 
     #[test]
+    fn a_vault_that_holds_one_file_opens_that_file() {
+        let s = setup();
+        let mut app = app(&s);
+        let file = s.dir.path().join("report.pdf");
+        fs::write(&file, b"%PDF").unwrap();
+        let at = file.display().to_string();
+        app.command(Command::Unlock(0));
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        let actions = app.open_finished(&s.a, Ok(at.clone()));
+        assert!(
+            matches!(&actions[..], [Action::ShowFolder(p)] if *p == at),
+            "{actions:?}"
+        );
+        assert_eq!(app.vaults()[0].state, VaultState::Open(Some(at)));
+    }
+
+    #[test]
     fn unlock_asks_then_opens_where_the_list_says() {
         let s = setup();
         let mut app = app(&s);
@@ -1034,7 +1541,10 @@ mod tests {
 
         open_ok(&mut app, &s.a, "V:\\");
         assert_eq!(app.vaults()[0].state, VaultState::Open(Some("V:\\".into())));
-        assert_eq!(app.tooltip(), "Lockbox: 1 vault open");
+        assert_eq!(
+            app.tooltip(),
+            format!("Lockbox {}: 1 vault open", Version::this())
+        );
         let actions = app.command(Command::Show(0));
         assert!(matches!(&actions[..], [Action::ShowFolder(p)] if p == "V:\\"));
         // Not locked, so no second unlock.
@@ -1045,7 +1555,10 @@ mod tests {
         assert_eq!(app.vaults()[0].state, VaultState::Closing);
         assert!(app.close_finished(&s.a, Ok(())).is_empty());
         assert_eq!(app.vaults()[0].state, VaultState::Locked);
-        assert_eq!(app.tooltip(), "Lockbox: all vaults locked");
+        assert_eq!(
+            app.tooltip(),
+            format!("Lockbox {}: all vaults locked", Version::this())
+        );
     }
 
     #[test]
@@ -1372,6 +1885,7 @@ mod tests {
                 "Lock all",
                 "Add a vault...",
                 "Lock automatically",
+                &format!("Lockbox version {}", Version::this()),
                 "Exit"
             ]
         );
@@ -1490,5 +2004,434 @@ mod tests {
             "{actions:?}"
         );
         assert_eq!(has_line(&app), Some(true));
+    }
+
+    fn release(v: &str) -> Release {
+        let version = Version::parse(v).unwrap();
+        Release {
+            version,
+            setup: crate::update::setup_name(version),
+            sha256: [7; 32],
+        }
+    }
+
+    fn updating_app(s: &Setup, auto: bool) -> App {
+        let mut app = app(s);
+        app.updates = true;
+        app.version = Version::parse("0.2.0").unwrap();
+        app.settings.update_automatically = auto;
+        app
+    }
+
+    fn labels(menu: &[MenuItem]) -> Vec<String> {
+        menu.iter()
+            .filter_map(|m| match m {
+                MenuItem::Item { label, .. } | MenuItem::Submenu { label, .. } => {
+                    Some(label.clone())
+                }
+                MenuItem::Separator => None,
+            })
+            .collect()
+    }
+
+    fn notices(actions: &[Action]) -> Vec<String> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notify { title, .. } => Some(title.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_menu_shows_the_version_and_a_manual_check_reports_back() {
+        let s = setup();
+        let mut app = updating_app(&s, false);
+        let l = labels(&app.menu());
+        assert!(l.contains(&"Check for updates".to_string()), "{l:?}");
+        assert!(l.contains(&"Update automatically".to_string()), "{l:?}");
+        assert!(l.contains(&"Lockbox version 0.2.0".to_string()), "{l:?}");
+        assert_eq!(app.tooltip(), "Lockbox 0.2.0: all vaults locked");
+
+        // Up to date.
+        let actions = app.command(Command::CheckForUpdates);
+        assert!(
+            matches!(&actions[..], [Action::CheckForUpdate]),
+            "{actions:?}"
+        );
+        assert_eq!(app.update, UpdateState::Checking);
+        assert!(labels(&app.menu()).contains(&"Checking for updates...".to_string()));
+        // A second click while checking does nothing.
+        assert!(app.command(Command::CheckForUpdates).is_empty());
+        let actions = app.update_checked(Ok(release("0.2.0")));
+        assert_eq!(notices(&actions), ["Lockbox is up to date"]);
+        assert!(labels(&app.menu()).contains(&"Lockbox version 0.2.0 (up to date)".to_string()));
+
+        // Couldn't check.
+        app.command(Command::CheckForUpdates);
+        let actions = app.update_checked(Err("no answer".into()));
+        assert_eq!(notices(&actions), ["Couldn't check for updates"]);
+        assert!(matches!(app.update, UpdateState::Failed(_)));
+
+        // A newer one, with updating automatically off: offered, not fetched.
+        app.command(Command::CheckForUpdates);
+        let actions = app.update_checked(Ok(release("0.10.0")));
+        assert_eq!(notices(&actions), ["Lockbox 0.10.0 is out"]);
+        assert_eq!(app.update, UpdateState::Available(release("0.10.0")));
+        let l = labels(&app.menu());
+        assert!(l.contains(&"Update now to 0.10.0".to_string()), "{l:?}");
+        assert!(
+            l.contains(&"Lockbox version 0.2.0 (0.10.0 is out)".to_string()),
+            "{l:?}"
+        );
+        // Ticking "Update automatically" saves it.
+        app.command(Command::ToggleUpdateAutomatically);
+        assert!(
+            TraySettings::load_from(s.dir.path())
+                .unwrap()
+                .0
+                .update_automatically
+        );
+    }
+
+    #[test]
+    fn update_now_downloads_locks_everything_then_installs() {
+        let s = setup();
+        let mut app = updating_app(&s, false);
+        app.command(Command::CheckForUpdates);
+        app.update_checked(Ok(release("0.3.0")));
+        // A vault is open, another opening.
+        app.command(Command::Unlock(0));
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        app.password_entered(std::slice::from_ref(&s.b), pw("pw"));
+
+        let actions = app.command(Command::UpdateNow);
+        assert!(
+            matches!(&actions[..], [Action::DownloadUpdate(r)] if r.version.to_string() == "0.3.0"),
+            "{actions:?}"
+        );
+        assert!(labels(&app.menu()).contains(&"Downloading 0.3.0...".to_string()));
+
+        let actions = app.update_downloaded(Ok(()));
+        assert_eq!(closes(&actions), vec![s.a.clone()]);
+        assert_eq!(notices(&actions), ["Updating Lockbox"]);
+        assert!(matches!(app.update, UpdateState::Installing(_)));
+        // No unlocking while it updates.
+        assert!(app.command(Command::UnlockAll).is_empty());
+        assert!(app.command(Command::Unlock(0)).is_empty());
+
+        // The first vault locks; the second finishes opening, so it locks too.
+        assert!(app.close_finished(&s.a, Ok(())).is_empty());
+        let actions = app.open_finished(&s.b, Ok("W:\\".into()));
+        assert_eq!(closes(&actions), vec![s.b.clone()]);
+        let actions = app.close_finished(&s.b, Ok(()));
+        assert!(
+            matches!(&actions[..], [Action::InstallUpdate(r)] if r.version.to_string() == "0.3.0"),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn a_vault_that_wont_lock_stops_the_update() {
+        let s = setup();
+        let mut app = updating_app(&s, false);
+        app.command(Command::CheckForUpdates);
+        app.update_checked(Ok(release("0.3.0")));
+        app.command(Command::Unlock(0));
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        app.command(Command::UpdateNow);
+        app.update_downloaded(Ok(()));
+        let actions = app.close_finished(&s.a, Err("busy".into()));
+        assert_eq!(
+            notices(&actions),
+            ["Taxes didn't lock", "Lockbox didn't update"]
+        );
+        assert_eq!(app.update, UpdateState::Ready(release("0.3.0")));
+        // Unlocking works again; Update now tries again.
+        assert!(!app.command(Command::Unlock(1)).is_empty());
+        app.close_finished(&s.a, Ok(()));
+        let actions = app.command(Command::UpdateNow);
+        assert!(
+            matches!(&actions[..], [Action::InstallUpdate(_)]),
+            "{actions:?}"
+        );
+        // The setup didn't start.
+        let actions = app.install_failed("not there".into());
+        assert_eq!(notices(&actions), ["Lockbox didn't update"]);
+        assert!(matches!(app.update, UpdateState::Failed(_)));
+    }
+
+    #[test]
+    fn updating_automatically_downloads_quietly_and_installs_when_nothing_is_open() {
+        let s = setup();
+        let mut app = updating_app(&s, true);
+        let actions = app.check_for_updates(true);
+        assert!(matches!(&actions[..], [Action::CheckForUpdate]));
+        // Up to date or failing: nothing said.
+        assert!(app.update_checked(Ok(release("0.1.9"))).is_empty());
+        assert_eq!(app.update, UpdateState::UpToDate);
+        app.check_for_updates(true);
+        assert!(app.update_checked(Err("offline".into())).is_empty());
+
+        app.check_for_updates(true);
+        let actions = app.update_checked(Ok(release("0.2.1")));
+        assert!(
+            matches!(&actions[..], [Action::DownloadUpdate(_)]),
+            "{actions:?}"
+        );
+        // While downloading, the timer doesn't check again.
+        assert!(app.check_for_updates(true).is_empty());
+        // A failed download is retried at the next check, without a word.
+        assert!(app.update_downloaded(Err("cut off".into())).is_empty());
+        app.check_for_updates(true);
+        app.update_checked(Ok(release("0.2.1")));
+        assert!(app.update_downloaded(Ok(())).is_empty());
+        assert_eq!(app.update, UpdateState::Ready(release("0.2.1")));
+
+        // Waits while a vault is open or a window is waiting for an answer.
+        app.command(Command::Unlock(0));
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        assert!(app.update_tick(false).is_empty());
+        app.command(Command::Lock(0));
+        app.close_finished(&s.a, Ok(()));
+        assert!(app.update_tick(true).is_empty());
+        let actions = app.update_tick(false);
+        assert!(
+            matches!(&actions[..], [Action::InstallUpdate(_)]),
+            "{actions:?}"
+        );
+
+        // Turned off: a downloaded update waits for Update now.
+        let mut app = updating_app(&s, false);
+        app.update = UpdateState::Ready(release("0.2.1"));
+        assert!(app.update_tick(false).is_empty());
+        // And the timer's checks don't download.
+        app.update = UpdateState::NotChecked;
+        app.check_for_updates(true);
+        assert!(app.update_checked(Ok(release("0.2.1"))).is_empty());
+        assert_eq!(app.update, UpdateState::Available(release("0.2.1")));
+    }
+
+    #[test]
+    fn without_updates_only_the_version_shows() {
+        let s = setup();
+        let mut app = app(&s);
+        let l = labels(&app.menu());
+        assert!(!l.iter().any(|l| l.contains("update")), "{l:?}");
+        assert!(app.check_for_updates(false).is_empty());
+        assert!(app.command(Command::CheckForUpdates).is_empty());
+    }
+
+    /// Drives as folders under a temporary folder: `connect` makes one
+    /// appear with a serial number, `disconnect` hides it (its files go
+    /// with it).
+    struct Drives {
+        dir: tempfile::TempDir,
+        connected: RefCell<Vec<(PathBuf, u32)>>,
+        mounted: RefCell<HashSet<PathBuf>>,
+    }
+
+    impl Drives {
+        fn new() -> Self {
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                connected: RefCell::new(Vec::new()),
+                mounted: RefCell::new(HashSet::new()),
+            }
+        }
+        fn root(&self, letter: &str) -> PathBuf {
+            self.dir.path().join(letter)
+        }
+        /// Settings folder for the app.
+        fn config(&self) -> PathBuf {
+            self.dir.path().join("settings")
+        }
+        fn vault(&self, letter: &str, name: &str) -> PathBuf {
+            let v = self.root(letter).join(format!("{name}.lockbox"));
+            fs::create_dir_all(&v).unwrap();
+            fs::write(v.join(vault::HEADER_FILE), b"header").unwrap();
+            v
+        }
+        fn connect(&self, letter: &str, serial: u32) -> PathBuf {
+            let root = self.root(letter);
+            let away = self.dir.path().join(format!("away-{serial}"));
+            if away.exists() {
+                fs::rename(&away, &root).unwrap();
+            }
+            fs::create_dir_all(&root).unwrap();
+            self.connected.borrow_mut().push((root.clone(), serial));
+            root
+        }
+        fn disconnect(&self, letter: &str) {
+            let root = self.root(letter);
+            let mut c = self.connected.borrow_mut();
+            let i = c.iter().position(|(r, _)| *r == root).unwrap();
+            let (_, serial) = c.remove(i);
+            fs::rename(&root, self.dir.path().join(format!("away-{serial}"))).unwrap();
+        }
+    }
+
+    impl Probe for Drives {
+        fn exists(&self, vault: &Path) -> bool {
+            vault.join(vault::HEADER_FILE).is_file()
+        }
+        fn is_mounted(&self, vault: &Path) -> bool {
+            self.mounted.borrow().contains(vault)
+        }
+        fn volume_serial(&self, path: &Path) -> Option<u32> {
+            self.connected
+                .borrow()
+                .iter()
+                .find(|(r, _)| path.starts_with(r))
+                .map(|(_, s)| *s)
+        }
+        fn vaults_at(&self, root: &Path) -> Vec<PathBuf> {
+            SystemProbe.vaults_at(root)
+        }
+        fn drive_root(&self, path: &Path) -> Option<PathBuf> {
+            let rest = path.strip_prefix(self.dir.path()).ok()?;
+            let letter = rest.components().next()?;
+            Some(self.dir.path().join(letter))
+        }
+    }
+
+    fn drive_app(d: &Drives) -> App {
+        let (app, notices) = App::load(&d.config(), d);
+        assert!(notices.is_empty(), "{notices:?}");
+        app
+    }
+
+    #[test]
+    fn a_usb_vault_is_found_under_another_drive_letter() {
+        let d = Drives::new();
+        d.connect("E", 7);
+        let taxes = d.vault("E", "Taxes");
+        let mut list = VaultList::default();
+        list.add(&taxes).unwrap();
+        // A list from before serial numbers were kept.
+        list.entries[0].volume = None;
+        list.save_to(&d.config()).unwrap();
+        let mut app = drive_app(&d);
+        // The tray notes the drive's serial number while it's there.
+        assert!(app.drives_arrived(&[], &d).is_empty());
+        let list = VaultList::load_from(&d.config()).unwrap();
+        assert_eq!(list.entries[0].volume, Some(7));
+
+        d.disconnect("E");
+        app.refresh(&d).unwrap();
+        assert_eq!(app.vaults()[0].state, VaultState::Missing);
+
+        // Another drive laid out the same way is a different vault.
+        let g = d.connect("G", 9);
+        d.vault("G", "Taxes");
+        let n = notices(&app.drives_arrived(std::slice::from_ref(&g), &d));
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].starts_with("Found Taxes on drive"), "{n:?}");
+        assert_eq!(app.vaults()[0].state, VaultState::Missing);
+        assert_eq!(app.vaults().len(), 2);
+
+        // The same drive back as F: moves the listed vault, quietly.
+        let f = d.connect("F", 7);
+        assert!(app.drives_arrived(std::slice::from_ref(&f), &d).is_empty());
+        assert_eq!(app.vaults()[0].entry.path, f.join("Taxes.lockbox"));
+        assert_eq!(app.vaults()[0].state, VaultState::Locked);
+        let list = VaultList::load_from(&d.config()).unwrap();
+        assert_eq!(list.entries[0].path, f.join("Taxes.lockbox"));
+        assert_eq!(list.entries[0].volume, Some(7));
+        assert_eq!(list.entries[1].volume, Some(9));
+    }
+
+    #[test]
+    fn vaults_on_a_new_drive_are_added_once() {
+        let d = Drives::new();
+        let h = d.connect("H", 3);
+        let photos = d.vault("H", "Photos");
+        fs::create_dir_all(h.join("Plain folder")).unwrap();
+        fs::create_dir_all(h.join("Empty.lockbox")).unwrap();
+        let mut app = drive_app(&d);
+        let n = notices(&app.drives_arrived(std::slice::from_ref(&h), &d));
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].starts_with("Found Photos on drive"), "{n:?}");
+        assert_eq!(app.vaults().len(), 1);
+        assert_eq!(app.vaults()[0].entry.path, photos);
+        assert_eq!(app.vaults()[0].entry.volume, Some(3));
+        assert!(app.drives_arrived(std::slice::from_ref(&h), &d).is_empty());
+        assert_eq!(app.vaults().len(), 1);
+
+        // An open vault's own drive letter isn't a new drive to look on.
+        let v = d.connect("V", 4);
+        d.vault("V", "Inside");
+        app.password_entered(std::slice::from_ref(&photos), pw("pw"));
+        open_ok(&mut app, &photos, &v.to_string_lossy());
+        d.mounted.borrow_mut().insert(photos.clone());
+        assert!(app.drives_arrived(std::slice::from_ref(&v), &d).is_empty());
+        assert_eq!(app.vaults().len(), 1);
+    }
+
+    #[test]
+    fn removing_a_drive_locks_the_vaults_on_it() {
+        let d = Drives::new();
+        d.connect("E", 1);
+        d.connect("F", 2);
+        let a = d.vault("E", "Taxes");
+        let b = d.vault("E", "Photos");
+        let c = d.vault("F", "Work");
+        let mut list = VaultList::default();
+        for v in [&a, &b, &c] {
+            list.add(v).unwrap();
+        }
+        list.save_to(&d.config()).unwrap();
+        let mut app = drive_app(&d);
+        let all = vec![a.clone(), b.clone(), c.clone()];
+        app.password_entered(&all, pw("pw"));
+        open_ok(&mut app, &a, "X:\\");
+        open_ok(&mut app, &b, "Y:\\");
+        open_ok(&mut app, &c, "Z:\\");
+        assert_eq!(app.busy_vaults(), all);
+
+        let actions = app.drive_removing(&a, &d);
+        assert_eq!(closes(&actions), vec![a.clone(), b.clone()]);
+        assert_eq!(app.busy_vaults(), all, "still locking");
+        let n = notices(&app.close_finished(&a, Ok(())));
+        assert_eq!(n, vec!["Taxes is locked".to_string()]);
+        assert_eq!(app.busy_vaults(), vec![b.clone(), c.clone()]);
+        // A close that fails says so, not that the drive can go.
+        let n = notices(&app.close_finished(&b, Err("timed out".into())));
+        assert_eq!(n, vec!["Photos didn't lock".to_string()]);
+        // A later lock of the same vault is an ordinary one.
+        let actions = app.lock_all(Trigger::Menu);
+        assert_eq!(closes(&actions), vec![b.clone(), c.clone()]);
+        assert!(notices(&app.close_finished(&b, Ok(()))).is_empty());
+        // Nothing busy on a drive: nothing to do.
+        assert!(app.drive_removing(&a, &d).is_empty());
+    }
+
+    #[test]
+    fn a_vault_pulled_out_while_open_says_so_once() {
+        let d = Drives::new();
+        d.connect("E", 1);
+        let a = d.vault("E", "Taxes");
+        let mut list = VaultList::default();
+        list.add(&a).unwrap();
+        list.save_to(&d.config()).unwrap();
+        let mut app = drive_app(&d);
+        app.password_entered(std::slice::from_ref(&a), pw("pw"));
+        open_ok(&mut app, &a, "X:\\");
+        d.mounted.borrow_mut().insert(a.clone());
+        app.refresh(&d).unwrap();
+        assert!(app.take_lost().is_empty());
+
+        d.disconnect("E");
+        app.refresh(&d).unwrap();
+        assert_eq!(app.vaults()[0].state, VaultState::Missing);
+        let n = notices(&app.take_lost());
+        assert_eq!(n, vec!["Taxes's drive was removed".to_string()]);
+        app.refresh(&d).unwrap();
+        assert!(app.take_lost().is_empty());
+        assert!(app.busy_vaults().is_empty());
     }
 }

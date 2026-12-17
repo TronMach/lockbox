@@ -34,8 +34,8 @@ use windows_sys::Win32::System::Console::{
 use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
 use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, INFINITE, OpenEventW, OpenProcessToken,
-    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcess, INFINITE, OpenEventW,
+    OpenProcessToken, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
 };
 
 /// A string as a null-terminated UTF-16 buffer.
@@ -174,13 +174,63 @@ fn current_user_sid() -> Result<String> {
     }
 }
 
-/// The highest drive letter not in use, from Z: down to D:.
-pub fn free_drive_letter() -> Option<char> {
-    // SAFETY: no arguments; returns a bit mask of drives in use.
-    let used = unsafe { GetLogicalDrives() };
-    ('D'..='Z')
-        .rev()
-        .find(|c| used & (1 << (*c as u32 - 'A' as u32)) == 0)
+/// A drive letter held for one vault while it's mounted: a named mutex
+/// (`Local\\Lockbox.Drive.<letter>`) that every Lockbox mount on a letter
+/// takes first. Two vaults opening at the same moment can both see the
+/// same letter free, but only one can hold its claim, so they never end up
+/// on the same letter (the second would hide the first). Windows lets go
+/// of it when the mount ends, even if its process is killed.
+pub struct DriveClaim(HANDLE);
+
+// SAFETY: a mutex handle can be used and closed from any thread.
+unsafe impl Send for DriveClaim {}
+// SAFETY: the handle is only closed, by Drop.
+unsafe impl Sync for DriveClaim {}
+
+impl Drop for DriveClaim {
+    fn drop(&mut self) {
+        // SAFETY: our handle, closed once.
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Claims `letter` for this process, or `None` if another Lockbox mount
+/// holds it (or the claim couldn't be made).
+pub fn claim_drive(letter: char) -> Option<DriveClaim> {
+    let letter = letter.to_ascii_uppercase();
+    if !letter.is_ascii_uppercase() {
+        return None;
+    }
+    let name: Vec<u16> = format!("Local\\Lockbox.Drive.{letter}")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: `name` is null-terminated; the handle is closed by
+    // DriveClaim or here.
+    unsafe {
+        let handle = CreateMutexW(null(), 0, name.as_ptr());
+        if handle.is_null() {
+            return None;
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(handle);
+            return None;
+        }
+        Some(DriveClaim(handle))
+    }
+}
+
+/// The highest drive letter that's free and not claimed by another
+/// Lockbox mount, from Z: down to D:, claimed for this one.
+pub fn claim_free_drive() -> Option<(char, DriveClaim)> {
+    ('D'..='Z').rev().find_map(|c| {
+        if drive_in_use(c) {
+            return None;
+        }
+        let claim = claim_drive(c)?;
+        // Another mount may have finished on it between the two looks.
+        (!drive_in_use(c)).then_some((c, claim))
+    })
 }
 
 /// Whether drive `letter` is in use.
@@ -189,7 +239,7 @@ pub fn drive_in_use(letter: char) -> bool {
     if !letter.is_ascii_uppercase() {
         return true;
     }
-    // SAFETY: as above.
+    // SAFETY: no arguments; returns a bit mask of drives in use.
     let used = unsafe { GetLogicalDrives() };
     used & (1 << (letter as u32 - 'A' as u32)) != 0
 }
@@ -347,10 +397,12 @@ impl CloseSignal {
         unsafe { SetEvent(self.event) };
     }
 
-    /// Waits until the signal is set.
-    pub fn wait(&self) {
-        // SAFETY: as above.
-        unsafe { WaitForSingleObject(self.event, INFINITE) };
+    /// Waits until the signal is set or `timeout` passes; `true` if it
+    /// was set.
+    pub fn wait_for(&self, timeout: Duration) -> bool {
+        let ms = u32::try_from(timeout.as_millis()).unwrap_or(INFINITE - 1);
+        // SAFETY: as above. WAIT_OBJECT_0 is 0.
+        unsafe { WaitForSingleObject(self.event, ms) == 0 }
     }
 }
 
@@ -412,4 +464,23 @@ pub fn request_close(vault_id: &[u8; 16], timeout: Duration) -> Result<bool> {
         std::thread::sleep(Duration::from_millis(100));
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod drive_claim_tests {
+    use super::*;
+
+    #[test]
+    fn a_drive_letter_is_claimed_by_one_mount_at_a_time() {
+        let (first, held) = claim_free_drive().expect("a free letter");
+        // Another claim on the same letter fails while it's held, so the
+        // next free claim is a different letter.
+        assert!(claim_drive(first).is_none());
+        let (second, other) = claim_free_drive().expect("another free letter");
+        assert_ne!(first, second);
+        drop(held);
+        let again = claim_drive(first).expect("free again once let go");
+        drop((again, other));
+        assert!(claim_drive('1').is_none());
+    }
 }

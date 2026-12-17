@@ -1,5 +1,7 @@
 //! `lockbox lock <folder>`: encrypts a folder into a vault, then removes
-//! the plain folder.
+//! the plain folder. `lockbox lock <file>` does the same for one file: its
+//! vault holds just that file, and remembers it was a file (see
+//! `Vault::write_info`), so unlocking puts it back as a file.
 //!
 //! For each file: encrypt it to a `.tmp` file in the vault, flush it, read
 //! it back to the end and compare its hash with the original's, rename it
@@ -107,11 +109,14 @@ fn split_rel(rel: &str) -> (&str, &str) {
 /// What `lockbox lock` did (`--windows` shows it).
 #[cfg_attr(not(windows), allow(dead_code))]
 pub enum Outcome {
-    /// Locked a folder (or finished an interrupted lock) into `vault`.
+    /// Locked a folder or a file (or finished an interrupted lock) into
+    /// `vault`.
     Locked {
         files: usize,
         folders: usize,
         vault: std::path::PathBuf,
+        /// It was one file, not a folder.
+        is_file: bool,
     },
     /// Closed this open vault.
     Closed(std::path::PathBuf),
@@ -194,30 +199,47 @@ fn is_link(path: &Path) -> Result<bool> {
 }
 
 fn create(source: &Path, root: &Path, recovery: &RecoveryChoice) -> Result<Outcome> {
-    if !source.is_dir() {
-        bail!("{} isn't a folder", source.display());
+    if !source.exists() {
+        bail!("there's no file or folder at {}", source.display());
     }
     if is_link(source)? {
         // An open vault shows up as a mount point: locking it would move
         // its files out of one vault into another.
         bail!(
-            "{} is a link or an open vault, not a plain folder. Lockbox only locks plain folders",
+            "{} is a link or an open vault, not a plain file or folder. Lockbox only locks \
+             plain files and folders",
             source.display()
         );
     }
-    if source.to_str().is_none() {
-        bail!("the folder's path isn't valid Unicode");
+    let source_is_file = source.is_file();
+    if !source_is_file && !source.is_dir() {
+        bail!("{} isn't a file or a folder", source.display());
     }
-    let tree = scan(source)?;
+    if source.to_str().is_none() {
+        bail!("the path {} isn't valid Unicode", source.display());
+    }
+    let tree = if source_is_file {
+        Tree {
+            dirs: Vec::new(),
+            files: vec![file_name(source)?.to_string()],
+        }
+    } else {
+        scan(source)?
+    };
+    check_files_fit(source, source_is_file, &tree, root)?;
     let kdf = settings::kdf_for_new_password()?;
 
-    eprintln!(
-        "Locking {} ({} files, {} folders) into {}.",
-        source.display(),
-        tree.files.len(),
-        tree.dirs.len(),
-        root.display()
-    );
+    if source_is_file {
+        eprintln!("Locking {} into {}.", source.display(), root.display());
+    } else {
+        eprintln!(
+            "Locking {} ({} files, {} folders) into {}.",
+            source.display(),
+            tree.files.len(),
+            tree.dirs.len(),
+            root.display()
+        );
+    }
     let password = prompt::new_password("New master password: ")?;
     let recovery_key = if recovery.reuse {
         prompt::recovery_key()?
@@ -239,10 +261,50 @@ fn create(source: &Path, root: &Path, recovery: &RecoveryChoice) -> Result<Outco
     // later run clears these files away (see `vault::leftover`).
     let mut journal = Journal::open(root, vault.key())?;
     journal.append(Record::Lock(source.to_path_buf()))?;
-    vault.write_info(source)?;
+    vault.write_info(source, source_is_file)?;
     vault::write_header(root, &vault.header, password.as_bytes())?;
     drop(password);
-    lock_files(&mut vault, journal, source)
+    lock_files(&mut vault, journal, source, source_is_file)
+}
+
+/// Refuses, before anything moves, a file too big for the drive the vault
+/// goes on: a USB drive formatted as FAT32 can't hold a file of 4 GiB or
+/// more, and a locked file is a little bigger than the file itself.
+fn check_files_fit(source: &Path, is_file: bool, tree: &Tree, root: &Path) -> Result<()> {
+    let Some(volume) = root.parent().and_then(lockbox_vault::volume::info) else {
+        return Ok(());
+    };
+    let Some(limit) = volume.max_file_size() else {
+        return Ok(());
+    };
+    for rel in &tree.files {
+        let path = if is_file {
+            source.to_path_buf()
+        } else {
+            fsutil::join_rel(source, rel)
+        };
+        let len = fs::metadata(&path)
+            .with_context(|| format!("can't read {}", path.display()))?
+            .len();
+        if lockbox_core::file::encrypted_len(len) > limit {
+            bail!(
+                "{} is too big for drive {}, which is formatted as {}: that can't hold a file \
+                 of 4 GB or more. Nothing was locked. Format the drive as exFAT or NTFS, or \
+                 move that file somewhere else first",
+                path.display(),
+                volume.root.display(),
+                volume.file_system
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A file's name, which has to be valid Unicode to go in a vault.
+fn file_name(path: &Path) -> Result<&str> {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("{} has no name Lockbox can use", path.display()))
 }
 
 fn resume(source: &Path, root: &Path) -> Result<Outcome> {
@@ -269,35 +331,62 @@ fn resume(source: &Path, root: &Path) -> Result<Outcome> {
         ),
     }
     eprintln!("Finishing an interrupted lock of {}.", source.display());
+    let is_file = vault.read_original()?.is_file;
     let journal = Journal::open(root, vault.key())?;
-    lock_files(&mut vault, journal, source)
+    lock_files(&mut vault, journal, source, is_file)
 }
 
-fn lock_files(vault: &mut Vault, journal: Journal, source: &Path) -> Result<Outcome> {
+fn lock_files(
+    vault: &mut Vault,
+    journal: Journal,
+    source: &Path,
+    is_file: bool,
+) -> Result<Outcome> {
     let root = vault.root.clone();
-    let (files, folders) = move_files(vault, journal, source).context(
-        "the lock stopped partway. Every file is either still in the folder or verified in \
+    let (files, folders) = move_files(vault, journal, source, is_file).context(
+        "the lock stopped partway. Every file is either still where it was or verified in \
          the vault. Fix the problem and run the same command again to finish, or run \
          `lockbox unlock --extract` to put everything back",
     )?;
-    println!(
-        "Locked {} files and {} folders into {}.",
-        files,
-        folders,
-        root.display()
-    );
+    if is_file {
+        println!("Locked {} into {}.", source.display(), root.display());
+    } else {
+        println!(
+            "Locked {} files and {} folders into {}.",
+            files,
+            folders,
+            root.display()
+        );
+    }
     crate::vaults::remember(&root);
     Ok(Outcome::Locked {
         files,
         folders,
         vault: root,
+        is_file,
     })
 }
 
-fn move_files(vault: &mut Vault, mut journal: Journal, source: &Path) -> Result<(usize, usize)> {
+fn move_files(
+    vault: &mut Vault,
+    mut journal: Journal,
+    source: &Path,
+    is_file: bool,
+) -> Result<(usize, usize)> {
     vault.ensure_storage(&DirId::ROOT)?;
     let mut counts = (0, 0);
-    if source.exists() {
+    if is_file && source.exists() {
+        let name = file_name(source)?.to_string();
+        counts = (1, 0);
+        if !journal.state.done.contains(&name) {
+            lock_file(vault, &mut journal, &DirId::ROOT, &name, source, &name)?;
+        }
+        fsutil::remove_file(source)?;
+        if let Some(parent) = source.parent() {
+            fsutil::sync_dir(parent)?;
+        }
+        crash_point();
+    } else if !is_file && source.exists() {
         let tree = scan(source)?;
         counts = (tree.files.len(), tree.dirs.len());
         let mut ids: HashMap<&str, DirId> = HashMap::new();

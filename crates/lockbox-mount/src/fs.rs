@@ -39,15 +39,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
 use lockbox_core::file::{
     ENCRYPTED_CHUNK_SIZE, FILE_HEADER_LEN, FileCipher, FileHeader, plain_len,
 };
+use lockbox_core::table::ChunkTable;
 use lockbox_core::{DirId, file};
-use lockbox_vault::fsutil;
 use lockbox_vault::vault::{self, FOLDER_SUFFIX, Kind, LONG_NAME_SUFFIX, Vault};
+use lockbox_vault::{fsutil, updates};
 use zeroize::Zeroizing;
 
 use crate::draft::Draft;
@@ -168,6 +170,12 @@ struct FileInner {
     reader: Option<OpenFile>,
     /// Unsaved changes.
     draft: Option<Draft>,
+    /// Why the changes couldn't be saved when the program closed the file.
+    /// They're kept (the file stays in [`Tree::open`]) and saved again at
+    /// the next close, flush or rename; until then the file can't be
+    /// renamed, so a program that saves by renaming a new copy over the old
+    /// file gets an error instead of replacing it with what's in the vault.
+    unsaved: Option<String>,
 }
 
 impl FileState {
@@ -179,6 +187,7 @@ impl FileState {
                 deleted: false,
                 reader: None,
                 draft: None,
+                unsaved: None,
             }),
         })
     }
@@ -218,6 +227,27 @@ pub struct VaultFs {
     root: Node,
     tree: Mutex<Tree>,
     report: Report,
+    /// Files at least this big are made updatable when saved.
+    updatable_from: AtomicU64,
+    /// Saves in place are written into the file at once (false only in
+    /// tests, to leave what a crash after the commit would).
+    apply_saves: AtomicBool,
+    /// For tests: every save fails.
+    fail_saves: AtomicBool,
+}
+
+/// The size from which files are made updatable: [`updates::UPDATABLE_FROM`],
+/// or in a debug build `LOCKBOX_TEST_UPDATABLE_FROM` (for tests that run
+/// the command-line tool).
+fn updatable_from() -> u64 {
+    #[cfg(debug_assertions)]
+    if let Some(n) = std::env::var("LOCKBOX_TEST_UPDATABLE_FROM")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return n;
+    }
+    updates::UPDATABLE_FROM
 }
 
 /// The name kept for milestone 4's callers.
@@ -299,7 +329,44 @@ impl VaultFs {
                 open: HashMap::new(),
             }),
             report: Box::new(report),
+            updatable_from: AtomicU64::new(updatable_from()),
+            apply_saves: AtomicBool::new(true),
+            fail_saves: AtomicBool::new(false),
         })
+    }
+
+    /// For tests: files at least `bytes` big are made updatable.
+    #[doc(hidden)]
+    pub fn set_updatable_from(&self, bytes: u64) {
+        self.updatable_from.store(bytes, Ordering::Relaxed);
+    }
+
+    /// For tests: every save fails while `on`.
+    #[doc(hidden)]
+    pub fn fail_saves(&self, on: bool) {
+        self.fail_saves.store(on, Ordering::Relaxed);
+    }
+
+    /// For tests: saves in place stop right after their commit, as a crash
+    /// there would leave them.
+    #[doc(hidden)]
+    pub fn stop_saves_after_commit(&self, stop: bool) {
+        self.apply_saves.store(!stop, Ordering::Relaxed);
+    }
+
+    /// Finishes the saves in place a crash stopped after their commit, and
+    /// removes the ones it stopped before. Like
+    /// [`VaultFs::remove_stray_temporary_files`], only while this view owns
+    /// the vault and before any file is opened. Returns how many were
+    /// finished.
+    pub fn finish_interrupted_saves(&self) -> usize {
+        let vault = self.lock_vault();
+        let done = updates::recover(&vault.root, vault.key());
+        drop(vault);
+        for problem in &done.problems {
+            (self.report)(problem);
+        }
+        done.finished
     }
 
     /// The vault's folder on disk.
@@ -522,7 +589,7 @@ impl VaultFs {
             return Err(FsError::IsADirectory);
         }
         let vault = self.lock_vault();
-        OpenFile::open(vault.key(), &node.path)
+        OpenFile::open(vault.key(), &vault.root, &node.path)
     }
 
     /// `path` with every name as the vault keeps it (the case it was
@@ -629,13 +696,17 @@ impl VaultFs {
         if inner.draft.is_some()
             && let Err(e) = self.save(&mut inner)
         {
+            // Keep the changes: the next open sees them, and the next
+            // close, flush or rename tries the save again.
             (self.report)(&format!(
-                "changes to {:?} couldn't be saved: {e}",
+                "changes to {:?} couldn't be saved: {e}. They're kept while the vault is \
+                 open, and saving is tried again when the file is next closed or the vault \
+                 is locked",
                 inner.node.name
             ));
-            if let Some(draft) = inner.draft.take() {
-                draft.discard();
-            }
+            inner.unsaved = Some(e.to_string());
+            inner.reader = None;
+            return;
         }
         inner.reader = None;
         let node = inner.node.clone();
@@ -659,19 +730,29 @@ impl VaultFs {
         let Some(draft) = inner.draft.as_mut() else {
             return Ok(());
         };
+        if self.fail_saves.load(Ordering::Relaxed) {
+            return Err(FsError::Io(io::Error::other(
+                "saving is switched off for a test",
+            )));
+        }
         let vault = self.lock_vault();
-        let result = draft.commit(vault.key(), &inner.node.path);
+        let apply = self.apply_saves.load(Ordering::Relaxed);
+        let result = draft.commit(vault.key(), &vault.root, &inner.node.path, apply);
         drop(vault);
         crate::trace::trace!(
             "save {:?}: {:?}",
             inner.node.name,
-            result.as_ref().map(|r| r.0).map_err(|e| e.to_string())
+            result.as_ref().map(|r| r.size).map_err(|e| e.to_string())
         );
-        let (size, modified) = result?;
+        let saved = result?;
+        if let Some(note) = &saved.note {
+            (self.report)(&format!("{:?}: {note}", inner.node.name));
+        }
         inner.draft = None;
         inner.reader = None;
-        inner.node.size = size;
-        inner.node.modified = modified;
+        inner.unsaved = None;
+        inner.node.size = saved.size;
+        inner.node.modified = saved.modified;
         Ok(())
     }
 
@@ -704,6 +785,44 @@ impl VaultFs {
         }
     }
 
+    /// Names of the files whose changes couldn't be saved when they were
+    /// closed and are still kept unsaved.
+    pub fn unsaved_files(&self) -> Vec<String> {
+        let tree = self.lock_tree();
+        let mut out: Vec<String> = tree
+            .open
+            .values()
+            .filter_map(|s| {
+                let inner = s.lock();
+                inner.unsaved.as_ref().map(|_| inner.node.name.clone())
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Saves every open file's changes as the drive closes, including
+    /// changes kept after a failed save, and reports the ones that can't
+    /// be (they're lost with the drive). Returns how many couldn't be.
+    pub fn save_before_closing(&self) -> usize {
+        let states: Vec<Arc<FileState>> = self.lock_tree().open.values().cloned().collect();
+        let mut lost = 0;
+        for state in states {
+            let mut inner = state.lock();
+            if inner.deleted || inner.draft.is_none() {
+                continue;
+            }
+            if let Err(e) = self.save(&mut inner) {
+                lost += 1;
+                (self.report)(&format!(
+                    "changes to {:?} couldn't be saved before the vault closed: {e}",
+                    inner.node.name
+                ));
+            }
+        }
+        lost
+    }
+
     /// Reads plain bytes at `offset`; fewer than asked only at the end.
     pub fn read(&self, state: &FileState, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let mut inner = state.lock();
@@ -730,10 +849,17 @@ impl VaultFs {
             let vault = self.lock_vault();
             let source = match inner.reader.take() {
                 Some(reader) => reader,
-                None => OpenFile::open(vault.key(), &inner.node.path)?,
+                None => OpenFile::open(vault.key(), &vault.root, &inner.node.path)?,
             };
             let size = source.size();
-            let draft = Draft::new(vault.key(), &inner.node.path, Some(source), size)?;
+            let draft = Draft::new(
+                vault.key(),
+                &vault.root,
+                &inner.node.path,
+                Some(source),
+                size,
+                self.updatable_from.load(Ordering::Relaxed),
+            )?;
             inner.draft = Some(draft);
         }
         Ok(inner.draft.as_mut().expect("made above"))
@@ -840,9 +966,13 @@ impl VaultFs {
         if let Some(draft) = inner.draft.take() {
             draft.discard();
         }
+        let table = updates::table_of_entry(&self.vault_root(), &node.path);
         fsutil::remove_file(&node.path).map_err(io_err)?;
         if let Some(side) = long_name_file(&node.path) {
             let _ = std::fs::remove_file(side);
+        }
+        if let Some(table) = table {
+            let _ = std::fs::remove_file(table);
         }
         if let Some(id) = node.dir {
             let storage = self.lock_vault().storage_dir(&id);
@@ -887,6 +1017,11 @@ impl VaultFs {
         let new_parent_id = new_parent.dir.expect("a folder");
         let mut inner = state.lock();
         inner.live()?;
+        // Changes the program thinks are saved must be, before the file
+        // moves (it may be about to replace the file it was copied from).
+        if inner.unsaved.is_some() {
+            self.save(&mut inner)?;
+        }
         let node = inner.node.clone();
         if node.name.is_empty() {
             return Err(FsError::Denied);
@@ -928,6 +1063,10 @@ impl VaultFs {
             }
             // The saved version's reader holds the file open; let it go.
             inner.reader = None;
+            let root = self.vault_root();
+            let replaced_table = existing
+                .as_ref()
+                .and_then(|o| updates::table_of_entry(&root, &o.path));
             fsutil::replace(&node.path, &target.path)?;
             if let Some(other) = &existing
                 && other.path != target.path
@@ -936,6 +1075,9 @@ impl VaultFs {
                 if let Some(side) = long_name_file(&other.path) {
                     let _ = std::fs::remove_file(side);
                 }
+            }
+            if let Some(table) = replaced_table {
+                let _ = std::fs::remove_file(table);
             }
             if let Some(old_side) = long_name_file(&node.path)
                 && Some(&old_side) != target.long_name.as_ref().map(|(p, _)| p)
@@ -993,6 +1135,9 @@ impl VaultFs {
 /// chunk read is kept so small sequential reads don't decrypt it again.
 pub struct OpenFile {
     file: Mutex<File>,
+    header: FileHeader,
+    /// An updatable file's chunk table.
+    table: Option<ChunkTable>,
     cipher: FileCipher,
     encrypted_len: u64,
     size: u64,
@@ -1001,23 +1146,44 @@ pub struct OpenFile {
 }
 
 impl OpenFile {
-    /// Opens the vault file at `path`, checking its header and length.
-    pub fn open(key: &lockbox_core::VaultKey, path: &Path) -> Result<Self, FsError> {
+    /// Opens the vault file at `path` in the vault at `root`, checking its
+    /// header and length. A big file saved in place is read with its chunk
+    /// table, after finishing a save of it that a crash stopped.
+    pub fn open(key: &lockbox_core::VaultKey, root: &Path, path: &Path) -> Result<Self, FsError> {
         let mut file = File::open(path)?;
-        let encrypted_len = file.metadata()?.len();
-        let size = plain_len(encrypted_len).ok_or_else(|| {
-            FsError::Damaged(format!("{} has an impossible length", path.display()))
-        })?;
         let mut header = [0u8; FILE_HEADER_LEN];
         file.read_exact(&mut header)
             .map_err(|_| FsError::Damaged(format!("{} is too short", path.display())))?;
         let header = FileHeader::from_bytes(&header)
             .map_err(|e| FsError::Damaged(format!("{}: {e}", path.display())))?;
+        let table = if header.updatable {
+            updates::finish_pending(root, key, path, &header).map_err(|e| {
+                FsError::Damaged(format!("{}: an earlier save of it: {e:#}", path.display()))
+            })?;
+            Some(
+                updates::read_table(root, key, &header)
+                    .map_err(|e| FsError::Damaged(format!("{}: {e:#}", path.display())))?,
+            )
+        } else {
+            None
+        };
+        let encrypted_len = file.metadata()?.len();
+        let size = plain_len(encrypted_len).ok_or_else(|| {
+            FsError::Damaged(format!("{} has an impossible length", path.display()))
+        })?;
+        if table.as_ref().is_some_and(|t| t.size != size) {
+            return Err(FsError::Damaged(format!(
+                "{} doesn't have the length its chunk table says",
+                path.display()
+            )));
+        }
         let body = encrypted_len - FILE_HEADER_LEN as u64;
         let chunks = body.div_ceil(ENCRYPTED_CHUNK_SIZE as u64).max(1);
         Ok(Self {
             file: Mutex::new(file),
             cipher: FileCipher::new(key, &header),
+            header,
+            table,
             encrypted_len,
             size,
             chunks,
@@ -1028,6 +1194,16 @@ impl OpenFile {
     /// The plain size.
     pub fn size(&self) -> u64 {
         self.size
+    }
+
+    /// The file's header.
+    pub fn header(&self) -> &FileHeader {
+        &self.header
+    }
+
+    /// An updatable file's chunk table.
+    pub fn table(&self) -> Option<&ChunkTable> {
+        self.table.as_ref()
     }
 
     /// Reads plain bytes starting at `offset` into `buf`. Returns how many
@@ -1101,6 +1277,17 @@ impl OpenFile {
         last: bool,
         encrypted: &[u8],
     ) -> Result<Zeroizing<Vec<u8>>, FsError> {
+        // A chunk of an updatable file must be the one its table holds, not
+        // one from an earlier version.
+        if self
+            .table
+            .as_ref()
+            .is_some_and(|t| !t.holds(index, encrypted))
+        {
+            return Err(FsError::Damaged(format!(
+                "chunk {index} isn't the saved version"
+            )));
+        }
         self.cipher
             .decrypt_chunk(index, last, encrypted)
             .map_err(|_| FsError::Damaged(format!("chunk {index} failed authentication")))

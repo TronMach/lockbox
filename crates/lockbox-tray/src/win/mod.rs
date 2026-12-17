@@ -11,6 +11,8 @@
 /// The password window (shared with `lockbox --windows`).
 pub use lockbox_ui::ask as dialog;
 
+pub mod net;
+
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -23,8 +25,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use lockbox_vault::shell::Registry;
+use lockbox_vault::{fsutil, volume};
 use windows_sys::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    LRESULT, POINT, WPARAM,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -48,6 +56,7 @@ use zeroize::Zeroizing;
 
 use crate::app::{Action, App, Command, MenuItem, SystemProbe, VaultState};
 use crate::opener::{self, OpenError, Opener};
+use crate::update::{self, Release, UpdateState};
 
 /// The tray icon's messages.
 const WM_TRAY: u32 = WM_APP + 1;
@@ -55,6 +64,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_RESULT: u32 = WM_APP + 2;
 /// "Unlock with Lockbox" paths are waiting in [`Shared::unlocks`].
 const WM_UNLOCK: u32 = WM_APP + 3;
+/// Posted when drives arrive; the drives wait in `State::arrived`.
+const WM_DRIVES: u32 = WM_APP + 4;
 /// `WM_COPYDATA`'s tag for a path to unlock, from a second
 /// `lockbox-tray --unlock` (the right-click menu).
 const COPYDATA_UNLOCK: usize = 0x4C42_0001;
@@ -74,6 +85,10 @@ const PBT_APMSUSPEND: usize = 0x4;
 const SLEEP_WAIT: Duration = Duration::from_millis(1_800);
 /// How long signing out or shutting down waits.
 const END_SESSION_WAIT: Duration = Duration::from_secs(5);
+/// How long "Safely remove" waits for the vaults on the drive to lock
+/// before the tray says to try again. Windows waits longer than this for
+/// an answer.
+const REMOVE_WAIT: Duration = Duration::from_secs(20);
 
 /// The questions the tray asks, and opening a folder. [`Dialogs`] uses
 /// real windows; tests answer by themselves.
@@ -135,6 +150,8 @@ pub struct Snapshot {
     /// Whether the menu shows "Start when I sign in" ticked (`None`: not
     /// shown).
     pub start_at_sign_in: Option<bool>,
+    /// Where updating stands.
+    pub update: UpdateState,
 }
 
 struct Shared {
@@ -176,6 +193,26 @@ impl Handle {
     /// As if the PC were going to sleep.
     pub fn suspend(&self) {
         self.post(WM_POWERBROADCAST, PBT_APMSUSPEND, 0);
+    }
+
+    /// As if the drives in `mask` (bit 0 is `A:`) had just been connected.
+    pub fn drives_arrived(&self, mask: u32) {
+        let msg = DEV_BROADCAST_VOLUME {
+            dbcv_size: size_of::<DEV_BROADCAST_VOLUME>() as u32,
+            dbcv_devicetype: DBT_DEVTYP_VOLUME,
+            dbcv_unitmask: mask,
+            ..Default::default()
+        };
+        // SAFETY: SendMessageW returns once the window has handled the
+        // message, so `msg` outlives every read of it.
+        unsafe {
+            SendMessageW(
+                self.hwnd as HWND,
+                WM_DEVICECHANGE,
+                DBT_DEVICEARRIVAL as usize,
+                (&raw const msg) as isize,
+            )
+        };
     }
 
     /// As if "Unlock with Lockbox" were chosen on `path`.
@@ -229,6 +266,10 @@ enum Done {
     Closed(PathBuf, Result<(), String>),
     /// A `lockbox` process ended; check the vaults again.
     Exited,
+    /// The newest release's `latest.txt`.
+    Checked(Result<Release, String>),
+    /// The setup downloaded and checked.
+    Downloaded(Result<(), String>),
 }
 
 struct State {
@@ -248,6 +289,156 @@ struct State {
     /// Closes started and not yet reported.
     closing: usize,
     startup: Option<Startup>,
+    updates: Option<Updates>,
+    /// When the timer next checks for updates.
+    next_check: Instant,
+    /// A handle on each busy vault's folder, so Windows asks the tray
+    /// before removing the drive under it.
+    watches: Vec<Watch>,
+    /// Drives that arrived, for `WM_DRIVES`.
+    arrived: Vec<PathBuf>,
+}
+
+/// A handle on a busy vault's folder, registered for the drive's removal
+/// messages. While the tray holds it, Windows sends `DBT_DEVICEQUERYREMOVE`
+/// before "Safely remove" or Eject takes the drive away, and the tray
+/// locks the vault first. Dropping it closes the handle, so the tray never
+/// keeps a drive in use itself.
+struct Watch {
+    vault: PathBuf,
+    handle: HANDLE,
+    notify: HDEVNOTIFY,
+}
+
+impl Watch {
+    fn new(hwnd: HWND, vault: &Path) -> Option<Self> {
+        let wide = fsutil::wide_path(vault);
+        // SAFETY: `wide` is null-terminated; the handle is checked and
+        // owned by the value returned.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_READ_ATTRIBUTES,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let filter = DEV_BROADCAST_HANDLE {
+            dbch_size: size_of::<DEV_BROADCAST_HANDLE>() as u32,
+            dbch_devicetype: DBT_DEVTYP_HANDLE,
+            dbch_handle: handle,
+            ..Default::default()
+        };
+        // SAFETY: the filter lives for the call; our live window.
+        let notify = unsafe {
+            RegisterDeviceNotificationW(
+                hwnd,
+                (&raw const filter).cast(),
+                DEVICE_NOTIFY_WINDOW_HANDLE,
+            )
+        };
+        if notify.is_null() {
+            // SAFETY: the handle just opened.
+            unsafe { CloseHandle(handle) };
+            return None;
+        }
+        Some(Self {
+            vault: vault.to_path_buf(),
+            handle,
+            notify,
+        })
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // SAFETY: both were opened by `Watch::new` and are closed once.
+        unsafe {
+            UnregisterDeviceNotification(self.notify);
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+/// Watches the folders of the vaults that are busy now, and lets go of
+/// the rest.
+fn sync_watches(hwnd: HWND) {
+    with_state(|s| {
+        let busy = s.app.busy_vaults();
+        s.watches
+            .retain(|w| busy.iter().any(|b| fsutil::same_path(b, &w.vault)));
+        for vault in busy {
+            if !s
+                .watches
+                .iter()
+                .any(|w| fsutil::same_path(&w.vault, &vault))
+                && let Some(w) = Watch::new(hwnd, &vault)
+            {
+                s.watches.push(w);
+            }
+        }
+    });
+}
+
+/// `WM_DEVICECHANGE`. Returns what the message returns: `TRUE`, or
+/// `BROADCAST_QUERY_DENY` to keep a drive from being removed for now.
+fn device_change(hwnd: HWND, event: u32, lparam: LPARAM) -> LRESULT {
+    if lparam == 0 {
+        return 1;
+    }
+    // SAFETY: Windows sends a DEV_BROADCAST_HDR with these events; the
+    // longer structs are read only when the header says that's what it is.
+    let kind = unsafe { (*(lparam as *const DEV_BROADCAST_HDR)).dbch_devicetype };
+    match (event, kind) {
+        (DBT_DEVICEARRIVAL, DBT_DEVTYP_VOLUME) => {
+            // SAFETY: as above.
+            let mask = unsafe { (*(lparam as *const DEV_BROADCAST_VOLUME)).dbcv_unitmask };
+            // Windows waits on this message; read the drive afterwards.
+            with_state(|s| s.arrived.extend(volume::roots_from_mask(mask)));
+            // SAFETY: our live window.
+            unsafe { PostMessageW(hwnd, WM_DRIVES, 0, 0) };
+            1
+        }
+        (DBT_DEVICEQUERYREMOVE, DBT_DEVTYP_HANDLE) => {
+            // SAFETY: as above.
+            let handle = unsafe { (*(lparam as *const DEV_BROADCAST_HANDLE)).dbch_handle };
+            let Some(vault) = with_state(|s| {
+                s.watches
+                    .iter()
+                    .find(|w| w.handle == handle)
+                    .map(|w| w.vault.clone())
+            })
+            .flatten() else {
+                return 1;
+            };
+            let actions =
+                with_state(|s| s.app.drive_removing(&vault, &s.probe)).unwrap_or_default();
+            carry_out(hwnd, actions);
+            wait_for_closes(hwnd, REMOVE_WAIT);
+            sync_watches(hwnd);
+            let root = volume::root_of(&vault);
+            let still_busy =
+                with_state(|s| s.watches.iter().any(|w| volume::root_of(&w.vault) == root))
+                    .unwrap_or(false);
+            if still_busy {
+                notify(
+                    hwnd,
+                    "Lockbox is still locking",
+                    "Wait until it says the drive can be removed, then remove it again.",
+                );
+                BROADCAST_QUERY_DENY as LRESULT
+            } else {
+                1
+            }
+        }
+        _ => 1,
+    }
 }
 
 thread_local! {
@@ -274,6 +465,95 @@ impl Startup {
     }
 }
 
+/// Where updates come from and go.
+pub struct Updates {
+    /// The releases page: [`update::RELEASES`], or a test server.
+    pub releases: String,
+    /// Where setups are downloaded to (`%LOCALAPPDATA%\\Lockbox\\updates`).
+    pub dir: PathBuf,
+    /// How long after starting the first automatic check waits.
+    pub first_check: Duration,
+}
+
+impl Updates {
+    /// The real releases, downloaded beside Lockbox's local data.
+    /// `LOCKBOX_UPDATE_URL` points the tray at another copy of the
+    /// releases (the installer test's local server) and checks 5 seconds
+    /// after starting.
+    pub fn from_env(config_dir: &Path) -> Self {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join("Lockbox"))
+            .unwrap_or_else(|| config_dir.to_path_buf());
+        let test = std::env::var("LOCKBOX_UPDATE_URL")
+            .ok()
+            .filter(|u| !u.is_empty());
+        Self {
+            first_check: if test.is_some() {
+                Duration::from_secs(5)
+            } else {
+                update::FIRST_CHECK_AFTER
+            },
+            releases: test.unwrap_or_else(|| update::RELEASES.to_string()),
+            dir: local.join("updates"),
+        }
+    }
+}
+
+/// Reads and checks the newest release's `latest.txt`.
+fn check_latest(releases: &str) -> Result<Release, String> {
+    let body = net::get(&update::latest_url(releases), update::MAX_LATEST_BYTES)
+        .map_err(|e| format!("{e:#}"))?;
+    let text = String::from_utf8(body).map_err(|_| "the answer isn't text".to_string())?;
+    Release::parse(&text).map_err(|e| format!("{e:#}"))
+}
+
+/// Downloads `release`'s setup into `dir` (removing older ones) and checks
+/// its SHA-256 before giving it its name.
+fn download(releases: &str, dir: &Path, release: &Release) -> Result<(), String> {
+    let fail = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
+    std::fs::create_dir_all(dir).map_err(|e| fail("can't make the updates folder", &e))?;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("Lockbox-Setup-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let body = net::get(&release.setup_url(releases), update::MAX_SETUP_BYTES)
+        .map_err(|e| format!("{e:#}"))?;
+    if update::sha256(&body) != release.sha256 {
+        return Err("the download doesn't match its SHA-256, so it wasn't kept".to_string());
+    }
+    let part = dir.join(format!("{}.part", release.setup));
+    std::fs::write(&part, &body).map_err(|e| fail("can't save the download", &e))?;
+    std::fs::rename(&part, dir.join(&release.setup))
+        .map_err(|e| fail("can't save the download", &e))
+}
+
+/// Starts the downloaded setup: unattended, waiting for this tray to end,
+/// keeping the right-click menu and "Start when I sign in" as they are,
+/// and starting the new tray when it's done (or this one again if it
+/// fails).
+fn start_setup(dir: &Path, release: &Release) -> Result<(), String> {
+    let setup = dir.join(&release.setup);
+    let bytes = std::fs::read(&setup).map_err(|e| format!("can't read the setup: {e}"))?;
+    if update::sha256(&bytes) != release.sha256 {
+        return Err("the downloaded setup changed since it was checked".to_string());
+    }
+    let tray = std::env::current_exe().map_err(|e| format!("{e}"))?;
+    std::process::Command::new(&setup)
+        .arg("/VERYSILENT")
+        .arg("/SUPPRESSMSGBOXES")
+        .arg("/NORESTART")
+        .arg("/FROMTRAY=1")
+        .arg(format!("/TRAY={}", tray.display()))
+        .arg(format!("/LOG={}", dir.join("setup.log").display()))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("can't start the setup: {e}"))
+}
+
 /// What [`run`] needs.
 pub struct Options {
     /// Lockbox's settings folder (vault list, `tray.txt`, logs).
@@ -284,6 +564,9 @@ pub struct Options {
     pub prompter: Box<dyn Prompter>,
     /// "Start when I sign in" (`None` leaves it off the menu).
     pub startup: Option<Startup>,
+    /// Checking for and installing updates (`None` leaves them off the
+    /// menu).
+    pub updates: Option<Updates>,
 }
 
 /// Runs the tray on this thread until it exits. `ready` gets a [`Handle`]
@@ -294,6 +577,7 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
         opener,
         prompter,
         startup,
+        updates,
     } = options;
     let class = wide(CLASS);
     // SAFETY: plain Win32 calls; every pointer passed points at a live
@@ -336,6 +620,11 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
     let probe = SystemProbe;
     let (mut app, notices) = App::load(&config_dir, &probe);
     app.start_at_sign_in = startup.as_ref().map(Startup::is_on);
+    app.updates = updates.is_some();
+    let next_check = Instant::now()
+        + updates
+            .as_ref()
+            .map_or(update::CHECK_EVERY, |u| u.first_check);
     let (tx, rx) = channel();
     let shared = Arc::new(Shared {
         snapshot: Mutex::new(Snapshot::default()),
@@ -358,6 +647,10 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
             asks: VecDeque::new(),
             closing: 0,
             startup,
+            updates,
+            next_check,
+            watches: Vec::new(),
+            arrived: Vec::new(),
         })
     });
     PROMPTER.with(|p| *p.borrow_mut() = Some(prompter));
@@ -371,6 +664,13 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
         SetTimer(hwnd, TIMER_ID, TIMER_MS, None);
     }
     carry_out(hwnd, notices);
+    // USB drives already in: find vaults on them, or under a new letter.
+    let removable: Vec<PathBuf> = volume::connected_roots()
+        .into_iter()
+        .filter(|r| volume::is_removable(r))
+        .collect();
+    let actions = with_state(|s| s.app.drives_arrived(&removable, &s.probe)).unwrap_or_default();
+    carry_out(hwnd, actions);
     publish();
     ready(Handle {
         hwnd: hwnd as isize,
@@ -469,6 +769,7 @@ pub fn start() -> i32 {
             return 1;
         }
     };
+    let config_dir_for_updates = config_dir.clone();
     let startup = std::env::current_exe().ok().map(|tray| Startup {
         registry: Registry::from_env(),
         tray,
@@ -478,6 +779,7 @@ pub fn start() -> i32 {
         opener,
         prompter: Box::new(Dialogs),
         startup,
+        updates: Some(Updates::from_env(&config_dir_for_updates)),
     };
     let ready = move |tray: Handle| {
         if let Start::Unlock(path) = what {
@@ -650,7 +952,16 @@ unsafe extern "system" fn window_proc(
                         text: format!("{e:#}"),
                     });
                 }
+                actions.extend(s.app.take_lost());
                 actions.extend(s.app.idle_tick(idle));
+                if s.updates.is_some() && Instant::now() >= s.next_check {
+                    s.next_check = Instant::now() + update::CHECK_EVERY;
+                    if s.app.settings.update_automatically {
+                        actions.extend(s.app.check_for_updates(true));
+                    }
+                }
+                let asking = ASKING.with(Cell::get) || !s.asks.is_empty();
+                actions.extend(s.app.update_tick(asking));
                 actions
             })
             .unwrap_or_default();
@@ -686,7 +997,18 @@ unsafe extern "system" fn window_proc(
             }
             Some(0)
         }
+        WM_DEVICECHANGE => Some(device_change(hwnd, wparam as u32, lparam)),
+        WM_DRIVES => {
+            let roots = with_state(|s| std::mem::take(&mut s.arrived)).unwrap_or_default();
+            if !roots.is_empty() {
+                let actions =
+                    with_state(|s| s.app.drives_arrived(&roots, &s.probe)).unwrap_or_default();
+                carry_out(hwnd, actions);
+            }
+            Some(0)
+        }
         WM_DESTROY => {
+            with_state(|s| s.watches.clear());
             remove_icon(hwnd);
             // SAFETY: our live window.
             unsafe {
@@ -785,12 +1107,60 @@ fn carry_out(hwnd: HWND, actions: Vec<Action>) {
                 .unwrap_or_default();
                 queue.extend(actions);
             }
+            Action::CheckForUpdate => {
+                let Some((releases, tx)) = with_state(|s| {
+                    s.updates
+                        .as_ref()
+                        .map(|u| (u.releases.clone(), s.tx.clone()))
+                })
+                .flatten() else {
+                    continue;
+                };
+                let target = hwnd as isize;
+                std::thread::spawn(move || {
+                    let _ = tx.send(Done::Checked(check_latest(&releases)));
+                    post_result(target);
+                });
+            }
+            Action::DownloadUpdate(release) => {
+                let Some((releases, dir, tx)) = with_state(|s| {
+                    s.updates
+                        .as_ref()
+                        .map(|u| (u.releases.clone(), u.dir.clone(), s.tx.clone()))
+                })
+                .flatten() else {
+                    continue;
+                };
+                let target = hwnd as isize;
+                std::thread::spawn(move || {
+                    let _ = tx.send(Done::Downloaded(download(&releases, &dir, &release)));
+                    post_result(target);
+                });
+            }
+            Action::InstallUpdate(release) => {
+                let Some(dir) = with_state(|s| s.updates.as_ref().map(|u| u.dir.clone())).flatten()
+                else {
+                    continue;
+                };
+                match start_setup(&dir, &release) {
+                    // The setup waits for this process to end.
+                    // SAFETY: our live window.
+                    Ok(()) => unsafe {
+                        DestroyWindow(hwnd);
+                    },
+                    Err(e) => {
+                        let actions = with_state(|s| s.app.install_failed(e)).unwrap_or_default();
+                        queue.extend(actions);
+                    }
+                }
+            }
             Action::Quit => {
                 // SAFETY: our live window.
                 unsafe { DestroyWindow(hwnd) };
             }
         }
     }
+    sync_watches(hwnd);
     ask_waiting(hwnd);
 }
 
@@ -859,6 +1229,8 @@ fn drain_results(hwnd: HWND) {
                 let _ = s.app.refresh(&s.probe);
                 Vec::new()
             }
+            Done::Checked(result) => s.app.update_checked(result),
+            Done::Downloaded(result) => s.app.update_downloaded(result),
         })
         .unwrap_or_default();
         carry_out(hwnd, actions);
@@ -882,6 +1254,8 @@ fn wait_for_closes(hwnd: HWND, limit: Duration) {
                 s.app.close_finished(&vault, result)
             }
             Done::Exited => Vec::new(),
+            Done::Checked(result) => s.app.update_checked(result),
+            Done::Downloaded(result) => s.app.update_downloaded(result),
         })
         .unwrap_or_default();
         carry_out(hwnd, actions);
@@ -1064,6 +1438,7 @@ fn publish() {
             hotkey_problem: s.app.hotkey_problem.clone(),
             tooltip: s.app.tooltip(),
             start_at_sign_in: s.app.start_at_sign_in,
+            update: s.app.update.clone(),
         };
         let old = s.shared.snapshot.lock().unwrap().tooltip.clone();
         let tip_hwnd = (old != snapshot.tooltip && s.icon).then_some(s.hwnd);

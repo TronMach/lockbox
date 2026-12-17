@@ -39,7 +39,7 @@ jobs:
         env:
           # Fail, rather than skip, the drive tests if WinFsp isn't there.
           LOCKBOX_REQUIRE_WINFSP: "1"
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   load:
     # Milestone 6's heavy-load gate: everything in docs/load-test.md that
@@ -186,6 +186,6 @@ jobs:
       - name: Fuzz each target for 60 seconds
         working-directory: crates/lockbox-core
         run: |
-          for target in vault_header file_chunks file_tamper names; do
+          for target in vault_header file_chunks file_tamper names chunk_table; do
             cargo fuzz run --target x86_64-unknown-linux-gnu "$target" -- -max_total_time=60 -max_len=140000 -rss_limit_mb=4096
           done

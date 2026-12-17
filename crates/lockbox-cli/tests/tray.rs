@@ -11,7 +11,7 @@ mod common;
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -179,6 +179,7 @@ fn the_tray_unlocks_a_vault_and_every_trigger_locks_it() {
                 },
                 prompter: Box::new(answers),
                 startup: None,
+                updates: None,
             };
             win::run(options, move |h| tx.send(h).unwrap())
         })
@@ -187,7 +188,10 @@ fn the_tray_unlocks_a_vault_and_every_trigger_locks_it() {
     let first = tray.snapshot();
     assert_eq!(first.vaults.len(), 1);
     assert_eq!(*state(&first), VaultState::Locked);
-    assert_eq!(first.tooltip, "Lockbox: all vaults locked");
+    assert_eq!(
+        first.tooltip,
+        format!("Lockbox {}: all vaults locked", env!("CARGO_PKG_VERSION"))
+    );
 
     // A wrong password asks again, saying so; then it opens on a drive
     // letter (the default).
@@ -203,7 +207,10 @@ fn the_tray_unlocks_a_vault_and_every_trigger_locks_it() {
         fs::read(Path::new(&at).join("return.txt")).unwrap(),
         b"owed nothing"
     );
-    assert_eq!(tray.snapshot().tooltip, "Lockbox: 1 vault open");
+    assert_eq!(
+        tray.snapshot().tooltip,
+        format!("Lockbox {}: 1 vault open", env!("CARGO_PKG_VERSION"))
+    );
     tray.choose(Command::Show(0));
     tray.wait_for(WAIT, |_| !answers.shown.lock().unwrap().is_empty())
         .unwrap();
@@ -316,6 +323,16 @@ fn start_tray(
     answers: &Answers,
     startup: Option<win::Startup>,
 ) -> (Handle, std::thread::JoinHandle<anyhow::Result<()>>) {
+    start_tray_with(config, answers, startup, None)
+}
+
+/// Starts a tray on its own thread with `startup` and `updates` set.
+fn start_tray_with(
+    config: &Path,
+    answers: &Answers,
+    startup: Option<win::Startup>,
+    updates: Option<win::Updates>,
+) -> (Handle, std::thread::JoinHandle<anyhow::Result<()>>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let thread = {
         let (config, answers) = (config.to_path_buf(), answers.clone());
@@ -328,6 +345,7 @@ fn start_tray(
                 },
                 prompter: Box::new(answers),
                 startup,
+                updates,
             };
             win::run(options, move |h| tx.send(h).unwrap())
         })
@@ -428,4 +446,347 @@ fn unlock_with_lockbox_asks_the_running_tray() {
     tray.choose(Command::Exit);
     thread.join().unwrap().unwrap();
     assert!(!lockbox_mount::is_mounted(&vault));
+}
+
+/// A tiny web server on 127.0.0.1 standing in for GitHub's releases: it
+/// answers each path in `files` with 200 and its body, anything else with
+/// 404, and counts the requests.
+struct Releases {
+    url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Releases {
+    fn serve(files: Vec<(String, Vec<u8>)>) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/releases", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let found = files.iter().find(|(p, _)| *p == path);
+                let (status, body): (&str, &[u8]) = match found {
+                    Some((_, body)) => ("200 OK", body),
+                    None => ("404 Not Found", b"not here"),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(body);
+            }
+        });
+        Self { url, requests }
+    }
+}
+
+#[test]
+fn the_tray_checks_for_and_downloads_an_update() {
+    use lockbox_tray::update::{self, Release, UpdateState, Version};
+
+    let env = Env::new();
+    let config = env.path("config");
+    fs::create_dir_all(&config).unwrap();
+    // Updating automatically is off, so only the menu starts things.
+    fs::write(config.join("tray.txt"), "update_automatically=no\n").unwrap();
+    let this = Version::this();
+    let newer = Version {
+        patch: this.patch + 1,
+        ..this
+    };
+    let setup = b"a stand-in for the setup".repeat(10_000);
+    let release = Release {
+        version: newer,
+        setup: update::setup_name(newer),
+        sha256: update::sha256(&setup),
+    };
+    let tampered = Release {
+        sha256: update::sha256(b"something else"),
+        ..release.clone()
+    };
+    let latest = "/releases/latest/download/latest.txt".to_string();
+    let setup_path = format!("/releases/download/v{newer}/{}", release.setup);
+    let server = Releases::serve(vec![
+        (latest.clone(), release.to_text().into_bytes()),
+        (setup_path.clone(), setup.clone()),
+    ]);
+    // A second server whose latest.txt doesn't match its setup.
+    let bad = Releases::serve(vec![
+        (latest.clone(), tampered.to_text().into_bytes()),
+        (setup_path.clone(), setup.clone()),
+    ]);
+    // And one with no releases at all.
+    let none = Releases::serve(vec![]);
+
+    let dir = env.path("updates");
+    let answers = Answers::default();
+    for (releases, expect) in [(&none, "none"), (&bad, "bad"), (&server, "good")] {
+        let (tray, thread) = start_tray_with(
+            &config,
+            &answers,
+            None,
+            Some(win::Updates {
+                releases: releases.url.clone(),
+                dir: dir.clone(),
+                first_check: Duration::from_secs(3600),
+            }),
+        );
+        assert_eq!(tray.snapshot().update, UpdateState::NotChecked);
+        tray.choose(Command::CheckForUpdates);
+        let s = tray
+            .wait_for(WAIT, |s| {
+                !matches!(s.update, UpdateState::NotChecked | UpdateState::Checking)
+            })
+            .unwrap();
+        match expect {
+            "none" => {
+                assert!(
+                    matches!(&s.update, UpdateState::Failed(e) if e.contains("404")),
+                    "{s:?}"
+                );
+                assert!(
+                    s.notices
+                        .iter()
+                        .any(|(t, _)| t == "Couldn't check for updates")
+                );
+            }
+            _ => {
+                assert!(
+                    matches!(&s.update, UpdateState::Available(r) if r.version == newer),
+                    "{s:?}"
+                );
+                // Update now downloads, checks and (for the good one) gets
+                // as far as starting the setup, which isn't a real one, so
+                // that fails and says so.
+                tray.choose(Command::UpdateNow);
+                let s = tray
+                    .wait_for(WAIT, |s| matches!(s.update, UpdateState::Failed(_)))
+                    .unwrap_or_else(|| panic!("{:?}", tray.snapshot()));
+                let UpdateState::Failed(problem) = &s.update else {
+                    unreachable!()
+                };
+                if expect == "bad" {
+                    assert!(problem.contains("SHA-256"), "{problem}");
+                    assert!(!dir.join(&release.setup).exists());
+                } else {
+                    assert!(problem.contains("can't start the setup"), "{problem}");
+                    assert_eq!(fs::read(dir.join(&release.setup)).unwrap(), setup);
+                }
+            }
+        }
+        tray.choose(Command::Exit);
+        thread.join().unwrap().unwrap();
+    }
+    assert!(server.requests.lock().unwrap().contains(&setup_path));
+}
+
+#[test]
+fn unlock_all_opens_each_vault_on_its_own_drive_letter() {
+    if !winfsp_available() {
+        return;
+    }
+    let _mounts = one_mount_at_a_time();
+    let env = Env::new();
+    for (name, key) in [("Taxes", "taxes-key.txt"), ("Photos", "photos-key.txt")] {
+        let folder = env.path(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join(format!("{name}.txt")), name.as_bytes()).unwrap();
+        ok(&env.lock(&folder, key));
+    }
+    let config = env.path("config");
+    let answers = Answers::default();
+    answers
+        .passwords
+        .lock()
+        .unwrap()
+        .push_back(PASSWORD.to_string());
+    let (tray, thread) = start_tray(&config, &answers, None);
+    assert_eq!(tray.snapshot().vaults.len(), 2);
+
+    // One password for both; they open at the same moment.
+    tray.choose(Command::UnlockAll);
+    let s = tray
+        .wait_for(WAIT, |s| {
+            s.vaults
+                .iter()
+                .all(|(_, st)| matches!(st, VaultState::Open(Some(_))))
+        })
+        .unwrap_or_else(|| panic!("both didn't open: {:?}", tray.snapshot()));
+    let at: Vec<String> = s
+        .vaults
+        .iter()
+        .map(|(_, st)| match st {
+            VaultState::Open(Some(at)) => at.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_ne!(at[0], at[1], "two vaults on one drive letter");
+    // Each letter shows its own vault's files.
+    for (path, st) in &s.vaults {
+        let VaultState::Open(Some(at)) = st else {
+            unreachable!()
+        };
+        let name = lockbox_vault::config::display_name(path);
+        assert_eq!(
+            fs::read(Path::new(at).join(format!("{name}.txt"))).unwrap(),
+            name.as_bytes()
+        );
+    }
+    let asked = answers.asked.lock().unwrap().clone();
+    assert_eq!(asked, [("Unlock 2 vaults".to_string(), None)]);
+
+    tray.choose(Command::LockAll);
+    tray.wait_for(WAIT, |s| {
+        s.vaults.iter().all(|(_, st)| *st == VaultState::Locked)
+    })
+    .unwrap_or_else(|| panic!("both didn't lock: {:?}", tray.snapshot()));
+    tray.choose(Command::Exit);
+    thread.join().unwrap().unwrap();
+}
+
+#[test]
+fn unlocking_a_locked_file_opens_the_file() {
+    if !winfsp_available() {
+        return;
+    }
+    let _mounts = one_mount_at_a_time();
+    let env = Env::new();
+    let file = env.path("budget.txt");
+    fs::write(&file, b"rent, food").unwrap();
+    ok(&env.lock(&file, "key.txt"));
+    let config = env.path("config");
+    let vault = env.path("budget.txt.lockbox");
+
+    let answers = Answers::default();
+    answers
+        .passwords
+        .lock()
+        .unwrap()
+        .push_back(PASSWORD.to_string());
+    let (tray, thread) = start_tray(&config, &answers, None);
+    // The right-click menu on the vault.
+    assert!(tray.send_unlock(&vault), "the tray didn't take the path");
+    let at = wait_open(&tray);
+    assert!(at.ends_with(":\\budget.txt"), "opened at {at}");
+    assert_eq!(fs::read(&at).unwrap(), b"rent, food");
+    // The file itself is opened, as double-clicking it would.
+    tray.wait_for(WAIT, |_| !answers.shown.lock().unwrap().is_empty())
+        .unwrap_or_else(|| panic!("nothing was opened: {:?}", tray.snapshot()));
+    assert_eq!(*answers.shown.lock().unwrap(), vec![at.clone()]);
+
+    tray.choose(Command::Exit);
+    thread.join().unwrap().unwrap();
+    assert!(!lockbox_mount::is_mounted(&vault));
+}
+
+/// A drive letter for a folder (`subst`), removed when dropped: stands in
+/// for a USB drive.
+struct Subst(char);
+
+impl Subst {
+    fn new(letter: char, target: &Path) -> Self {
+        let status = std::process::Command::new("subst")
+            .arg(format!("{letter}:"))
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "subst {letter}: failed");
+        Self(letter)
+    }
+}
+
+impl Drop for Subst {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("subst")
+            .arg(format!("{}:", self.0))
+            .arg("/D")
+            .status();
+    }
+}
+
+fn mask(letter: char) -> u32 {
+    1 << (letter as u8 - b'A')
+}
+
+#[test]
+fn a_drive_with_a_vault_on_it_shows_in_the_tray_under_any_letter() {
+    if !winfsp_available() {
+        return;
+    }
+    let _mounts = one_mount_at_a_time();
+    let env = Env::new();
+    let usb = env.path("usb");
+    let folder = usb.join("Taxes");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.txt"), b"on the stick").unwrap();
+    ok(&env.lock(&folder, "key.txt"));
+    // Low letters: open vaults take the highest free ones.
+    let letters: Vec<char> = ('M'..='T')
+        .filter(|c| !Path::new(&format!("{c}:\\")).exists())
+        .take(2)
+        .collect();
+    let (first, second) = (letters[0], letters[1]);
+    let drive = Subst::new(first, &usb);
+
+    // Another PC: its own, empty list.
+    let config = env.path("other-pc");
+    let answers = Answers::default();
+    answers
+        .passwords
+        .lock()
+        .unwrap()
+        .push_back(PASSWORD.to_string());
+    let (tray, thread) = start_tray(&config, &answers, None);
+    assert!(tray.snapshot().vaults.is_empty());
+
+    tray.drives_arrived(mask(first));
+    let on_first = PathBuf::from(format!("{first}:\\Taxes.lockbox"));
+    let s = tray
+        .wait_for(WAIT, |s| s.vaults.len() == 1)
+        .unwrap_or_else(|| panic!("the vault wasn't added: {:?}", tray.snapshot()));
+    assert!(
+        lockbox_vault::fsutil::same_path(&s.vaults[0].0, &on_first),
+        "{:?}",
+        s.vaults
+    );
+    let found = format!("Found Taxes on drive {first}:");
+    assert!(
+        s.notices.iter().any(|(t, _)| *t == found),
+        "{:?}",
+        s.notices
+    );
+
+    tray.choose(Command::Unlock(0));
+    let at = wait_open(&tray);
+    assert_eq!(
+        fs::read(Path::new(&at).join("a.txt")).unwrap(),
+        b"on the stick"
+    );
+    tray.choose(Command::LockAll);
+    wait_locked(&tray, &on_first);
+
+    // The same drive back under another letter: the same entry follows it.
+    drop(drive);
+    let _drive = Subst::new(second, &usb);
+    tray.drives_arrived(mask(second));
+    let on_second = PathBuf::from(format!("{second}:\\Taxes.lockbox"));
+    tray.wait_for(WAIT, |s| {
+        s.vaults.len() == 1
+            && lockbox_vault::fsutil::same_path(&s.vaults[0].0, &on_second)
+            && s.vaults[0].1 == VaultState::Locked
+    })
+    .unwrap_or_else(|| panic!("the vault didn't move: {:?}", tray.snapshot()));
+
+    tray.choose(Command::Exit);
+    thread.join().unwrap().unwrap();
 }

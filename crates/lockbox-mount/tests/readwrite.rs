@@ -658,3 +658,83 @@ fn full_names_come_back_in_the_case_they_were_made() {
         Err(FsError::NotFound)
     ));
 }
+
+#[test]
+fn changes_that_fail_to_save_are_kept_and_block_a_replacing_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let (fs, reports) = common::open(&tv.root);
+    write_file(&fs, "doc.txt", b"first version");
+
+    // A program edits the file in place; the save fails when it closes it.
+    fs.fail_saves(true);
+    write_file(&fs, "doc.txt", b"second version, not saved yet");
+    assert_eq!(fs.unsaved_files(), vec!["doc.txt".to_string()]);
+    assert!(
+        reports
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("couldn't be saved")),
+        "{reports:?}"
+    );
+    // The changes are kept: the listing and a new handle show them.
+    assert_eq!(read_file(&fs, "doc.txt"), b"second version, not saved yet");
+    let top = fs.lookup("").unwrap();
+    let listed = fs.list(&top).unwrap();
+    let doc = listed.iter().find(|n| n.name == "doc.txt").unwrap();
+    assert_eq!(doc.size, 29);
+
+    // A program that saves a new copy and renames it over the original:
+    // the copy's save fails, so the rename is refused and the original
+    // stays as it was in the vault.
+    fs.fail_saves(false);
+    write_file(&fs, "report.txt", b"report, saved");
+    fs.fail_saves(true);
+    let copy = fs.create("report.tmp", Kind::File).unwrap();
+    fs.write(&copy, Some(0), b"report, new", false).unwrap();
+    fs.close(&copy);
+    let copy = fs.open_handle("report.tmp").unwrap();
+    assert!(fs.rename(&copy, "report.txt", true).is_err());
+    fs.close(&copy);
+    assert_eq!(read_file(&fs, "report.txt"), b"report, saved");
+
+    // Once saving works again, the next close saves, and the rename goes.
+    fs.fail_saves(false);
+    let state = fs.open_handle("doc.txt").unwrap();
+    fs.close(&state);
+    let copy = fs.open_handle("report.tmp").unwrap();
+    fs.rename(&copy, "report.txt", true).unwrap();
+    fs.close(&copy);
+    assert!(fs.unsaved_files().is_empty());
+    drop(fs);
+    let (files, _) = contents(&tv.root);
+    assert_eq!(files["doc.txt"], b"second version, not saved yet");
+    assert_eq!(files["report.txt"], b"report, new");
+    assert!(!files.contains_key("report.tmp"));
+    assert!(leftovers(&tv.root).is_empty());
+}
+
+#[test]
+fn changes_still_unsaved_when_the_vault_closes_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let (fs, reports) = common::open(&tv.root);
+    write_file(&fs, "doc.txt", b"first version");
+    fs.fail_saves(true);
+    write_file(&fs, "doc.txt", b"second version");
+    assert_eq!(fs.save_before_closing(), 1);
+    assert!(
+        reports
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.contains("before the vault closed")),
+        "{reports:?}"
+    );
+    fs.fail_saves(false);
+    assert_eq!(fs.save_before_closing(), 0);
+    drop(fs);
+    let (files, _) = contents(&tv.root);
+    assert_eq!(files["doc.txt"], b"second version");
+}

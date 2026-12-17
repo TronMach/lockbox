@@ -48,3 +48,10 @@ path = "fuzz_targets/file_tamper.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "chunk_table"
+path = "fuzz_targets/chunk_table.rs"
+test = false
+doc = false
+bench = false

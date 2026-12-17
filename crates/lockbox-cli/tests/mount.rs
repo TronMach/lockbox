@@ -8,7 +8,7 @@
 mod common;
 
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -238,4 +238,82 @@ fn a_killed_mount_keeps_the_old_or_new_version() {
     child.wait().unwrap();
     ok(&env.run(&["unlock", "--extract", &v], &format!("{PASSWORD}\n")));
     assert!(folder.join("hello.txt").is_file());
+}
+
+#[test]
+fn a_locked_file_opens_on_a_drive_letter_and_saves_back() {
+    if !winfsp_available() {
+        return;
+    }
+    let env = Env::new();
+    let file = env.path("notes.txt");
+    fs::write(&file, b"first draft").unwrap();
+    ok(&env.lock(&file, "key.txt"));
+    assert!(!file.exists());
+    let vault = env.path("notes.txt.lockbox");
+    let v = vault.to_str().unwrap().to_string();
+
+    // It prints the file's path on the drive, and --at-folder can't put a
+    // folder where the file was, so it opens on a drive letter too.
+    let rounds: [(&[&str], &[u8], &[u8]); 2] = [
+        (&[], b"first draft", b"second draft"),
+        (&["--at-folder"], b"second draft", b"third draft"),
+    ];
+    for (extra, before, after) in rounds {
+        let (mut child, shown) = unlock(&env, &v, extra);
+        let text = shown.to_str().unwrap().to_string();
+        assert!(
+            text.len() == 12 && text.ends_with(":\\notes.txt"),
+            "opened at {text}"
+        );
+        assert_eq!(fs::read(&shown).unwrap(), before);
+        assert!(!file.exists(), "nothing appears where the file was");
+        fs::write(&shown, after).unwrap();
+        // Locking the file's own path closes it.
+        ok(&env.run(&["lock", file.to_str().unwrap()], ""));
+        assert!(wait_for_exit(&mut child).success());
+        wait_until_gone(&shown);
+    }
+
+    ok(&env.run(&["unlock", "--extract", &v], &format!("{PASSWORD}\n")));
+    assert_eq!(fs::read(&file).unwrap(), b"third draft");
+}
+
+#[test]
+fn a_vault_whose_drive_goes_away_closes_itself() {
+    if !winfsp_available() {
+        return;
+    }
+    let env = Env::new();
+    let folder = env.path("Taxes");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a.txt"), b"saved").unwrap();
+    ok(&env.lock(&folder, "key.txt"));
+    let vault = env.path("Taxes.lockbox");
+    let v = vault.to_str().unwrap().to_string();
+    let (mut child, at) = unlock(&env, &v, &[]);
+    fs::write(at.join("b.txt"), b"also saved").unwrap();
+
+    // As if the USB drive holding the vault were pulled out: its header is
+    // gone, and the mount closes itself instead of showing a drive with
+    // nothing behind it.
+    let header = vault.join("vault.lockbox");
+    let away = env.path("header-away");
+    fs::rename(&header, &away).unwrap();
+    let status = wait_for_exit(&mut child);
+    assert!(!status.success());
+    let mut err = String::new();
+    child
+        .stderr
+        .take()
+        .unwrap()
+        .read_to_string(&mut err)
+        .unwrap();
+    assert!(err.contains("isn't at"), "{err}");
+    wait_until_gone(&at);
+
+    // Plugged back in: what was saved is there.
+    fs::rename(&away, &header).unwrap();
+    ok(&env.run(&["unlock", "--extract", &v], &format!("{PASSWORD}\n")));
+    assert_eq!(fs::read(folder.join("b.txt")).unwrap(), b"also saved");
 }

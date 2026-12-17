@@ -14,6 +14,8 @@
 //! - [`file`](mod@file): file contents in 64 KiB chunks of XChaCha20-Poly1305, each with
 //!   a random nonce and bound to the file ID, its chunk number and a "last
 //!   chunk" flag. Per-file keys come from the vault key through HKDF.
+//! - [`table`](mod@table): for files changed in place, the tag of every
+//!   chunk, so a chunk from an earlier version can't be put back.
 //! - [`names`](mod@names): file and folder names, encrypted with AES-SIV and bound to the
 //!   ID of the folder that holds them.
 //!
@@ -30,6 +32,7 @@ mod kdf;
 mod keys;
 pub mod names;
 mod recovery;
+pub mod table;
 
 #[cfg(test)]
 mod kat;
