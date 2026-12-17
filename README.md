@@ -24,7 +24,7 @@ lockbox menu add                      Lock / Unlock with Lockbox on the right-cl
 
 ## Installing
 
-`powershell -File tools/package.ps1` builds `target\installer\Lockbox-Setup-<version>.exe` (needs [Inno Setup 6](https://jrsoftware.org/isdl.php) besides the build tools). It installs for the current user into `%LOCALAPPDATA%\Programs\Lockbox` without administrator rights, adds the right-click menu, starts the tray at sign-in (both can be unticked), and runs WinFsp's own installer when WinFsp is missing, which asks for an administrator once. Uninstalling leaves WinFsp, the vaults and the settings.
+`powershell -File tools/package.ps1` builds `target\installer\Lockbox-Setup-<version>.exe` (needs [Inno Setup 6](https://jrsoftware.org/isdl.php) besides the build tools, and the Windows SDK for Windows 11's first right-click menu). It installs for the current user into `%LOCALAPPDATA%\Programs\Lockbox` without administrator rights, adds the right-click menu (on Windows 11 also on the first menu, after one Windows permission prompt the first time), starts the tray at sign-in (both can be unticked), and runs WinFsp's own installer when WinFsp is missing, which asks for an administrator once. Uninstalling leaves WinFsp, the vaults and the settings.
 
 ## Layout
 
@@ -36,6 +36,7 @@ lockbox menu add                      Lock / Unlock with Lockbox on the right-cl
 | `crates/lockbox-mount` | WinFsp mount of an unlocked vault | 4, 5 |
 | `crates/lockbox-tray` | Tray app, auto-lock, Unlock with Lockbox | 7, 8 |
 | `crates/lockbox-ui` | The windows: passwords (with Show password), a new vault's recovery key, outcomes | 7, 8 |
+| `crates/lockbox-menu` | Lock and Unlock on Windows 11's first right-click menu (`lockbox_menu.dll`, through a sparse package) | 8 |
 | `packaging/windows`, `tools/package.ps1` | The installer (Inno Setup) | 8 |
 
 ## Building

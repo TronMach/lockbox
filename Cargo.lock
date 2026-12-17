@@ -686,6 +686,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "lockbox-menu"
+version = "0.2.0"
+dependencies = [
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "lockbox-mount"
 version = "0.2.0"
 dependencies = [

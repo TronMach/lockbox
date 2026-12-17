@@ -262,7 +262,7 @@ Tests: `lockbox-vault` config tests (list format, edits, paths compared without 
 
 ### Milestone 8: right-click menu, installer, tray at sign-in (2026-12-12)
 
-**Right-click menu** (`lockbox-vault/src/shell.rs`, `lockbox menu add | remove | status`): two classic Explorer verbs under `HKCU\Software\Classes\Directory\shell`, so no administrator. On Windows 11 they're under "Show more options" (the first-level menu needs a packaged app with a COM handler; not worth it for now).
+**Right-click menu** (`lockbox-vault/src/shell.rs`, `lockbox menu add | remove | status`): two classic Explorer verbs under `HKCU\Software\Classes\Directory\shell`, so no administrator. On Windows 11 they're under "Show more options" (the first-level menu needs a packaged app with a COM handler; added 2026-12-17, see "First right-click menu on Windows 11").
 
 - **Lock with Lockbox** (`Lockbox.Lock`), on every folder: runs `"<lockbox.exe>" lock --windows "%V"` (the Lock window, below; it ran `lock --wait-at-end` in a console until 2026-12-13). On an open vault it closes it, as `lockbox lock <vault>` does.
 - **Unlock with Lockbox** (`Lockbox.Unlock`), only on folders ending in `.lockbox` (`AppliesTo` = `System.ItemName:~>".lockbox"`): runs `"<lockbox-tray.exe>" --unlock "%V"`. If the tray is running, the new process hands the path over (`WM_COPYDATA` to the tray's window, after `AllowSetForegroundWindow` so the password window can come to the front) and ends; otherwise it becomes the tray and unlocks. The tray adds the vault to its list if it isn't there, asks for the password, and for a vault that's already open shows its files instead.
@@ -376,6 +376,21 @@ Known limits:
 - `lockbox lock` still writes files in the version 1 format; a big one switches on its first save in the open vault.
 - A crash between replacing a file and removing a table it no longer needs leaves a harmless unused table in `t/`.
 - Not yet measured on the PC: the load test (`docs/load-test.md`) with a big file edited in place.
+
+### First right-click menu on Windows 11 (2026-12-17)
+
+Lock with Lockbox and Unlock with Lockbox now show on Windows 11's first right-click menu, not only under Show more options.
+
+- **How:** Windows 11 shows only packaged extensions there: a COM class implementing `IExplorerCommand`, named in an app package. `crates/lockbox-menu` is that class, built as `lockbox_menu.dll`. One command serves files and folders: on a vault's folder (name ending in `.lockbox`) it reads Unlock with Lockbox and runs `lockbox-tray.exe --unlock "<vault>"`, on anything else Lock with Lockbox and `lockbox.exe lock --windows "<path>"`, the same programs and arguments as the classic verbs, found beside the DLL. It hides itself for more than one selected item, a drive's root, or something that isn't on a disk. Explorer loads it in a `dllhost.exe` of its own.
+- **The package:** a sparse package (`packaging/windows/menu/AppxManifest.xml`, name `Lockbox.Menu`) holding only its manifest and a logo; the DLL and programs stay in the install folder, given as its external location. `tools/package.ps1` packs it with the Windows SDK's `makeappx` (GitHub's Windows runners have it; without it the setup is built without the package, with a warning).
+- **Signing:** Windows registers a package only when its signature is trusted, and there's no paid certificate. Each build makes a certificate of its own (`CN=Lockbox menu`), signs the package, keeps the public part as `lockbox-menu.cer` and deletes the private key, so the certificate can't sign anything else.
+- **Setup** (Windows 11, menu ticked): copies `lockbox-menu.msix`, the `.cer` and `menu.ps1` beside the DLL and runs `menu.ps1 -Action Add`, which registers the package for the person installing. The first time, the certificate has to go into the computer's Trusted People, so Setup runs `menu.ps1 -Action Trust` as an administrator: one Windows permission prompt. Declining it leaves the classic menu working. Later installs find the package there and don't ask, and the package only changes when its manifest's version is raised, so updates replace just the DLL.
+- **Updates from the tray** never ask for an administrator: they register the package only when its certificate is already trusted. After updating to this version from the tray, running the setup once adds the first menu.
+- A running `dllhost.exe` may hold the old DLL during an update; Windows lets Setup rename it aside (`lockbox_menu.dll.<time>.old`), and the next update deletes the leftovers.
+- **Removing:** unticking the menu, `lockbox menu remove` and uninstalling remove the package for the person. The certificate stays in Trusted People (removing it needs an administrator, and it can't sign anything).
+- `lockbox menu add` also registers the package when `menu.ps1` is beside it and the certificate is trusted (otherwise it says to run the setup), and `lockbox menu status` adds a line for the first menu.
+
+Tests: `lockbox-menu`'s own (vault names; Unlock on a vault folder, Lock on anything else, hidden for several items, roots and items without a path; the programs and arguments match the classic verbs; the class id matches the manifest). The installer test records whether the package registered on the runner (Windows Server may not take it) and checks it's gone after uninstalling. Whether the items show on the first menu and run is a check on the PC.
 
 ## Next: milestone 9, moving real files
 

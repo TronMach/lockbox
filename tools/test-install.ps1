@@ -95,7 +95,7 @@ try {
     Check ($app -eq (Join-Path $env:LOCALAPPDATA 'Programs\Lockbox')) "installed for this account only ($app)"
     $lockbox = Join-Path $app 'lockbox.exe'
     $trayExe = Join-Path $app 'lockbox-tray.exe'
-    foreach ($f in $lockbox, $trayExe, (Join-Path $app 'LICENSE.txt')) {
+    foreach ($f in $lockbox, $trayExe, (Join-Path $app 'lockbox_menu.dll'), (Join-Path $app 'LICENSE.txt')) {
         Check (Test-Path $f) "$([System.IO.Path]::GetFileName($f)) installed"
     }
     Check (-not (Test-Path (Join-Path $app 'winfsp-x64.dll'))) "WinFsp's DLL isn't copied beside Lockbox"
@@ -111,6 +111,16 @@ try {
     Check ((Get-RegValue "$Classes\Lockbox.Unlock" 'AppliesTo') -eq 'System.ItemName:~>".lockbox"') 'Unlock only on vaults'
     Check ((Get-RegValue "$FileClasses\Lockbox.Lock\command" '(default)') -eq "`"$lockbox`" lock --windows `"%1`"") 'Lock command for files'
     Check ((Get-RegValue $RunKey 'Lockbox') -eq "`"$trayExe`"") 'tray starts at sign-in'
+    # Windows 11's first right-click menu (a sparse package): recorded, not checked, since a Windows Server runner
+    # may not take packages, and Explorer's menu can't be opened here.
+    $menuScript = Join-Path $app 'menu.ps1'
+    $topMenu = $null
+    if (Test-Path $menuScript) {
+        $topMenu = (& powershell -NoProfile -ExecutionPolicy Bypass -File $menuScript -Action Status | Out-String).Trim()
+        Write-Host "Windows 11's first menu (build $([Environment]::OSVersion.Version.Build)): $topMenu"
+    } else {
+        Write-Host "Windows 11's first menu: not in this build (no Windows SDK when it was packaged)"
+    }
 
     Step 'Lock and open a vault with the installed programs and WinFsp'
     $folder = Join-Path $work 'Taxes'
@@ -214,6 +224,10 @@ try {
     Check (-not (Test-Path "$Classes\Lockbox.Lock")) 'Lock menu removed'
     Check (-not (Test-Path "$Classes\Lockbox.Unlock")) 'Unlock menu removed'
     Check (-not (Test-Path -LiteralPath "$FileClasses\Lockbox.Lock")) 'Lock menu for files removed'
+    if ($topMenu -and $topMenu.StartsWith('on: ')) {
+        $left = & powershell -NoProfile -Command 'Get-AppxPackage -Name Lockbox.Menu | ForEach-Object PackageFullName'
+        Check (-not $left) "Windows 11's first menu removed"
+    }
     Check ($null -eq (Get-RegValue $RunKey 'Lockbox')) 'Run value removed'
     Check (-not (Test-Path $Shortcut)) 'Start menu shortcut removed'
     Check ($null -eq (Get-RegValue $UninstallKey 'InstallLocation')) 'gone from installed apps'

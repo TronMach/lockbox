@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Lockbox's sparse package: gives Lock and Unlock a place on Windows 11's first right-click menu.
+  It holds only this manifest and logo.png; everything it names (lockbox_menu.dll, lockbox-tray.exe) stays in
+  Lockbox's install folder, which Setup passes as the package's external location.
+  tools/package.ps1 packs and signs it into lockbox-menu.msix; Setup registers it for the person installing
+  (packaging/windows/menu.ps1). The class id is crates/lockbox-menu's CLSID: change both or neither.
+  Raise Version whenever this file changes, so Setup registers the new one over the old.
+  Publisher must be the signing certificate's subject (tools/package.ps1 makes it).
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+  xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+  IgnorableNamespaces="uap uap10 rescap desktop4 desktop5 com">
+  <Identity Name="Lockbox.Menu" ProcessorArchitecture="neutral" Publisher="CN=Lockbox menu" Version="1.0.0.0" />
+  <Properties>
+    <DisplayName>Lockbox</DisplayName>
+    <PublisherDisplayName>Lockbox</PublisherDisplayName>
+    <Logo>logo.png</Logo>
+    <uap10:AllowExternalContent>true</uap10:AllowExternalContent>
+  </Properties>
+  <Resources>
+    <Resource Language="en-us" />
+  </Resources>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+    <rescap:Capability Name="unvirtualizedResources" />
+  </Capabilities>
+  <Applications>
+    <Application Id="Lockbox" Executable="lockbox-tray.exe" uap10:TrustLevel="mediumIL" uap10:RuntimeBehavior="win32App">
+      <uap:VisualElements AppListEntry="none" DisplayName="Lockbox" Description="Locks folders and files into encrypted vaults."
+        BackgroundColor="transparent" Square150x150Logo="logo.png" Square44x44Logo="logo.png" />
+      <Extensions>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="Directory">
+              <desktop5:Verb Id="LockboxFolder" Clsid="42E73222-5777-4363-9ACE-DC17615AC7BC" />
+            </desktop5:ItemType>
+            <desktop5:ItemType Type="*">
+              <desktop5:Verb Id="LockboxFile" Clsid="42E73222-5777-4363-9ACE-DC17615AC7BC" />
+            </desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="Lockbox right-click menu">
+              <com:Class Id="42E73222-5777-4363-9ACE-DC17615AC7BC" Path="lockbox_menu.dll" ThreadingModel="STA" />
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+</Package>

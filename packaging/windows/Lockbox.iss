@@ -10,6 +10,14 @@
 ; "Start when I sign in" sets).
 ; Uninstalling removes the programs, the menu and the Run value. WinFsp, the vaults, the vault list and the
 ; settings in %APPDATA%\Lockbox stay.
+; On Windows 11 the menu also goes on the first right-click menu, not only under Show more options, when the build
+; has Lockbox's sparse package (/DMenuMsix and /DMenuCer, which tools/package.ps1 passes when the Windows SDK is
+; there): Setup copies lockbox-menu.msix, its certificate and menu.ps1 beside lockbox_menu.dll and runs
+; `menu.ps1 -Action Add`, which registers the package for this person. The first time, Windows needs the package's
+; certificate in the computer's Trusted People, so Setup runs `menu.ps1 -Action Trust` as an administrator (one
+; permission prompt); if that's declined the classic menu still works. Updates from the tray never ask: they add
+; the package only when the certificate is already trusted. Uninstalling removes the package (the certificate,
+; which can't sign anything else, stays).
 ; Unattended: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART, with /TASKS="menu,startup" (or fewer) to choose.
 ; The tray's "Update now" runs a downloaded setup with /FROMTRAY=1 /TRAY=<its lockbox-tray.exe>: Setup waits for
 ; that tray to exit, leaves the right-click menu and "Start when I sign in" as they are, and starts the new tray
@@ -59,6 +67,12 @@ Name: "startup"; Description: "Start Lockbox when I sign in"
 [Files]
 Source: "{#BinDir}\lockbox.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\lockbox-tray.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#BinDir}\lockbox_menu.dll"; DestDir: "{app}"; Flags: ignoreversion
+#ifdef MenuMsix
+Source: "{#MenuMsix}"; DestDir: "{app}"; DestName: "lockbox-menu.msix"; Flags: ignoreversion
+Source: "{#MenuCer}"; DestDir: "{app}"; DestName: "lockbox-menu.cer"; Flags: ignoreversion
+Source: "menu.ps1"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 Source: "..\..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "{#WinFspMsi}"; DestName: "winfsp.msi"; Flags: dontcopy
 
@@ -209,6 +223,80 @@ begin
       mbError, MB_OK, IDOK);
 end;
 
+function MenuScript(): String;
+begin
+  Result := ExpandConstant('{app}\menu.ps1');
+end;
+
+{ Runs menu.ps1 (Windows 11's first right-click menu) and logs what it printed. }
+function RunMenuScript(Action: String; Elevated: Boolean): Integer;
+var
+  PowerShell, Params, OutFile: String;
+  Lines: TArrayOfString;
+  I, Code: Integer;
+  Ok: Boolean;
+begin
+  Result := -1;
+  if not FileExists(MenuScript()) then
+    Exit;
+  PowerShell := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  Params := '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + MenuScript() + '" -Action ' + Action;
+  if Elevated then
+    Ok := ShellExec('runas', PowerShell, Params, '', SW_HIDE, ewWaitUntilTerminated, Code)
+  else begin
+    OutFile := ExpandConstant('{tmp}\menu-' + Action + '.txt');
+    Ok := Exec(ExpandConstant('{cmd}'), '/C ""' + PowerShell + '" ' + Params + ' > "' + OutFile + '" 2>&1"', '',
+      SW_HIDE, ewWaitUntilTerminated, Code);
+    if Ok and LoadStringsFromFile(OutFile, Lines) then
+      for I := 0 to GetArrayLength(Lines) - 1 do
+        Log('menu.ps1: ' + Lines[I]);
+  end;
+  if Ok then
+    Result := Code;
+  Log(Format('menu.ps1 -Action %s finished with %d', [Action, Result]));
+end;
+
+{ Lock and Unlock on Windows 11's first menu. MayAsk allows the one administrator step the first install needs. }
+procedure AddTopMenu(MayAsk: Boolean);
+var
+  Code: Integer;
+begin
+  if RunMenuScript('Add', False) <> 2 then
+    Exit;
+  if not MayAsk then begin
+    Log('The menu package''s certificate isn''t trusted yet; an update from the tray doesn''t ask, so only the ' +
+      'classic menu was refreshed');
+    Exit;
+  end;
+  WizardForm.StatusLabel.Caption := 'Adding Lockbox to Windows 11''s right-click menu (Windows asks once)...';
+  if RunMenuScript('Trust', True) = 0 then
+    Code := RunMenuScript('Add', False)
+  else
+    Log('Trusting the menu package''s certificate was declined or failed; the classic menu still works');
+end;
+
+{ A running dllhost.exe may still hold the old menu DLL, which Windows won't let Setup replace but does let it
+  rename: move it aside, and clear out ones from earlier updates that nothing holds any more. }
+procedure MoveOldMenuDll();
+var
+  Dll: String;
+  Found: TFindRec;
+begin
+  Dll := ExpandConstant('{app}\lockbox_menu.dll');
+  if FindFirst(Dll + '.*.old', Found) then begin
+    try
+      repeat
+        DeleteFile(ExpandConstant('{app}\') + Found.Name);
+      until not FindNext(Found);
+    finally
+      FindClose(Found);
+    end;
+  end;
+  if FileExists(Dll) and not DeleteFile(Dll) then
+    if not RenameFile(Dll, Dll + '.' + GetDateTimeString('yyyymmddhhnnss', #0, #0) + '.old') then
+      Log('Couldn''t move the old lockbox_menu.dll aside');
+end;
+
 procedure SetMenu();
 var
   Code: Integer;
@@ -221,6 +309,10 @@ begin
   if not Exec(ExpandConstant('{app}\lockbox.exe'), 'menu ' + Verb, '', SW_HIDE, ewWaitUntilTerminated, Code) or
       (Code <> 0) then
     Log(Format('lockbox menu %s failed (%d)', [Verb, Code]));
+  if Verb = 'add' then
+    AddTopMenu(True)
+  else
+    Code := RunMenuScript('Remove', False);
 end;
 
 { An update from the tray keeps the menu on or off, but adds it again when it's on, so it gains what
@@ -233,6 +325,8 @@ begin
     if not Exec(ExpandConstant('{app}\lockbox.exe'), 'menu add', '', SW_HIDE, ewWaitUntilTerminated, Code) or
         (Code <> 0) then
       Log(Format('lockbox menu add failed (%d)', [Code]));
+  if RegKeyExists(HKCU, LockVerb) then
+    AddTopMenu(False);
 end;
 
 procedure SetStartup();
@@ -245,6 +339,8 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
+  if CurStep = ssInstall then
+    MoveOldMenuDll();
   if CurStep = ssPostInstall then begin
     { An update from the tray keeps the choices the person has made since installing. }
     if FromTray() then
@@ -279,8 +375,11 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
 begin
   if CurUninstallStep = usUninstall then begin
+    Code := RunMenuScript('Remove', False);
     RegDeleteKeyIncludingSubkeys(HKCU, LockVerb);
     RegDeleteKeyIncludingSubkeys(HKCU, UnlockVerb);
     RegDeleteKeyIncludingSubkeys(HKCU, FileLockVerb);
