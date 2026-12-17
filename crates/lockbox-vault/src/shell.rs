@@ -1,6 +1,6 @@
-//! Lockbox in Windows itself: "Lock with Lockbox" and "Unlock with
-//! Lockbox" on a folder's right-click menu, and starting the tray app when
-//! the user signs in.
+//! Lockbox in Windows itself: "Lock with Lockbox" on a folder's or file's
+//! right-click menu, "Unlock with Lockbox" on a vault's, and starting the
+//! tray app when the user signs in.
 //!
 //! Both are plain values under `HKEY_CURRENT_USER`, so neither needs an
 //! administrator:
@@ -8,8 +8,11 @@
 //! - `Software\Classes\Directory\shell\Lockbox.Lock` and `…\Lockbox.Unlock`
 //!   are classic verbs (Windows 11 shows them under **Show more options**).
 //!   Lock runs `lockbox.exe lock --windows "<folder>"`, which asks for the
-//!   password and shows the recovery key in windows; Unlock runs `lockbox-tray.exe --unlock "<vault>"` and shows
-//!   only on folders whose name ends in `.lockbox`.
+//!   password and shows the recovery key in windows; Unlock runs
+//!   `lockbox-tray.exe --unlock "<vault>"` and shows only on folders whose
+//!   name ends in `.lockbox`.
+//! - `Software\Classes\*\shell\Lockbox.Lock` is the same Lock for files
+//!   (`lockbox.exe lock --windows "<file>"`).
 //! - `Software\Microsoft\Windows\CurrentVersion\Run`, value `Lockbox`,
 //!   starts `lockbox-tray.exe`.
 //!
@@ -23,6 +26,7 @@ use std::path::Path;
 /// The verbs' keys, under the classes root.
 pub const LOCK_VERB: &str = r"Directory\shell\Lockbox.Lock";
 pub const UNLOCK_VERB: &str = r"Directory\shell\Lockbox.Unlock";
+pub const FILE_LOCK_VERB: &str = r"*\shell\Lockbox.Lock";
 /// The value under the `Run` key.
 pub const RUN_NAME: &str = "Lockbox";
 /// The classes root and the `Run` key, under `HKEY_CURRENT_USER`.
@@ -59,6 +63,11 @@ pub fn lock_command(lockbox: &Path) -> String {
     format!("{} lock --windows \"%V\"", quoted(lockbox))
 }
 
+/// Lock for a file (`%1` is the file's path).
+pub fn file_lock_command(lockbox: &Path) -> String {
+    format!("{} lock --windows \"%1\"", quoted(lockbox))
+}
+
 pub fn unlock_command(tray: &Path) -> String {
     format!("{} --unlock \"%V\"", quoted(tray))
 }
@@ -73,6 +82,7 @@ pub fn menu_values(lockbox: &Path, tray: &Path) -> Vec<Value> {
     };
     let lock_cmd = format!(r"{LOCK_VERB}\command");
     let unlock_cmd = format!(r"{UNLOCK_VERB}\command");
+    let file_lock_cmd = format!(r"{FILE_LOCK_VERB}\command");
     vec![
         v(LOCK_VERB, None, LOCK_LABEL.into()),
         v(LOCK_VERB, Some("MultiSelectModel"), "Single".into()),
@@ -81,6 +91,9 @@ pub fn menu_values(lockbox: &Path, tray: &Path) -> Vec<Value> {
         v(UNLOCK_VERB, Some("AppliesTo"), UNLOCK_APPLIES_TO.into()),
         v(UNLOCK_VERB, Some("MultiSelectModel"), "Single".into()),
         v(&unlock_cmd, None, unlock_command(tray)),
+        v(FILE_LOCK_VERB, None, LOCK_LABEL.into()),
+        v(FILE_LOCK_VERB, Some("MultiSelectModel"), "Single".into()),
+        v(&file_lock_cmd, None, file_lock_command(lockbox)),
     ]
 }
 
@@ -184,22 +197,25 @@ mod win {
         /// Removes the right-click menu. Not there is fine.
         pub fn remove_menu(&self) -> Result<()> {
             delete_tree(&format!(r"{}\{LOCK_VERB}", self.classes))?;
-            delete_tree(&format!(r"{}\{UNLOCK_VERB}", self.classes))
+            delete_tree(&format!(r"{}\{UNLOCK_VERB}", self.classes))?;
+            delete_tree(&format!(r"{}\{FILE_LOCK_VERB}", self.classes))
         }
 
         /// Whether the right-click menu is there and runs these programs.
         pub fn menu_state(&self, lockbox: &Path, tray: &Path) -> MenuState {
             let lock = get(&format!(r"{}\{LOCK_VERB}\command", self.classes), None);
             let unlock = get(&format!(r"{}\{UNLOCK_VERB}\command", self.classes), None);
-            match (lock, unlock) {
-                (None, None) => MenuState::Off,
-                (Some(l), Some(u))
+            let file_lock = get(&format!(r"{}\{FILE_LOCK_VERB}\command", self.classes), None);
+            match (lock, unlock, file_lock) {
+                (None, None, None) => MenuState::Off,
+                (Some(l), Some(u), Some(f))
                     if same_command(&l, &lock_command(lockbox))
-                        && same_command(&u, &unlock_command(tray)) =>
+                        && same_command(&u, &unlock_command(tray))
+                        && same_command(&f, &file_lock_command(lockbox)) =>
                 {
                     MenuState::On
                 }
-                (l, u) => MenuState::Elsewhere(l.or(u).unwrap_or_default()),
+                (l, u, f) => MenuState::Elsewhere(l.or(u).or(f).unwrap_or_default()),
             }
         }
 
@@ -373,7 +389,13 @@ mod tests {
                 .iter()
                 .any(|v| v.key == LOCK_VERB && v.name == Some("AppliesTo"))
         );
-        for verb in [LOCK_VERB, UNLOCK_VERB] {
+        // Files get Lock too.
+        assert_eq!(find(FILE_LOCK_VERB, None), "Lock with Lockbox");
+        assert_eq!(
+            find(&format!(r"{FILE_LOCK_VERB}\command"), None),
+            format!("\"{}\" lock --windows \"%1\"", lockbox.display())
+        );
+        for verb in [LOCK_VERB, UNLOCK_VERB, FILE_LOCK_VERB] {
             assert_eq!(find(verb, Some("MultiSelectModel")), "Single");
         }
         assert_eq!(run_value(&tray), format!("\"{}\"", tray.display()));

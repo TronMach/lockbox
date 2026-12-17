@@ -28,6 +28,8 @@ if (-not $Setup -or -not (Test-Path $Setup)) { throw 'No setup to test; run tool
 $AppId = '{6F0B2D47-3C1E-4F7A-9B2E-5D8C4A1E7B93}_is1'
 $UninstallKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$AppId"
 $Classes = 'HKCU:\Software\Classes\Directory\shell'
+# Files' menu: '*' is a real key name here, so always -LiteralPath.
+$FileClasses = 'HKCU:\Software\Classes\*\shell'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Lockbox.lnk'
 $logs = Join-Path $root 'target\installer\logs'
@@ -107,6 +109,7 @@ try {
     Check ((Get-RegValue "$Classes\Lockbox.Lock\command" '(default)') -eq "`"$lockbox`" lock --windows `"%V`"") 'Lock command'
     Check ((Get-RegValue "$Classes\Lockbox.Unlock\command" '(default)') -eq "`"$trayExe`" --unlock `"%V`"") 'Unlock command'
     Check ((Get-RegValue "$Classes\Lockbox.Unlock" 'AppliesTo') -eq 'System.ItemName:~>".lockbox"') 'Unlock only on vaults'
+    Check ((Get-RegValue "$FileClasses\Lockbox.Lock\command" '(default)') -eq "`"$lockbox`" lock --windows `"%1`"") 'Lock command for files'
     Check ((Get-RegValue $RunKey 'Lockbox') -eq "`"$trayExe`"") 'tray starts at sign-in'
 
     Step 'Lock and open a vault with the installed programs and WinFsp'
@@ -159,6 +162,8 @@ try {
     try {
         # Turned off since installing: the update must leave it off.
         Remove-ItemProperty -Path $RunKey -Name 'Lockbox'
+        # An older version's menu, without Lock on files: the update adds it.
+        Remove-Item -LiteralPath "$FileClasses\Lockbox.Lock" -Recurse
         $updates = Join-Path $env:LOCALAPPDATA 'Lockbox\updates'
         Remove-Item -Recurse -Force $updates -ErrorAction SilentlyContinue
         $env:LOCKBOX_UPDATE_URL = "http://127.0.0.1:$port/releases"
@@ -186,6 +191,7 @@ try {
     Check ($null -ne $new) 'the new tray started'
     Check ($null -eq (Get-RegValue $RunKey 'Lockbox')) 'starting at sign-in stayed off'
     Check ((& $lockbox menu status | Out-String).Trim().StartsWith('on: ')) 'the right-click menu stayed'
+    Check ($null -ne (Get-RegValue "$FileClasses\Lockbox.Lock\command" '(default)')) 'the update added Lock on files'
     Stop-Process -Id $new.Id
     $new.WaitForExit()
 
@@ -207,6 +213,7 @@ try {
     Check (-not (Test-Path $app)) 'program folder removed'
     Check (-not (Test-Path "$Classes\Lockbox.Lock")) 'Lock menu removed'
     Check (-not (Test-Path "$Classes\Lockbox.Unlock")) 'Unlock menu removed'
+    Check (-not (Test-Path -LiteralPath "$FileClasses\Lockbox.Lock")) 'Lock menu for files removed'
     Check ($null -eq (Get-RegValue $RunKey 'Lockbox')) 'Run value removed'
     Check (-not (Test-Path $Shortcut)) 'Start menu shortcut removed'
     Check ($null -eq (Get-RegValue $UninstallKey 'InstallLocation')) 'gone from installed apps'

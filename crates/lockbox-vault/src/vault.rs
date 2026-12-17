@@ -39,6 +39,17 @@ pub const LONG_NAME_SUFFIX: &str = ".name";
 pub const TMP_SUFFIX: &str = ".tmp";
 
 const INFO_PREFIX: &str = "lockbox info 1\npath=";
+/// The `info` of a vault that holds one locked file.
+const FILE_INFO_PREFIX: &str = "lockbox info 1\nfile=";
+
+/// What a vault was locked from, from its `info` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Original {
+    /// The folder's path, or the file's.
+    pub path: PathBuf,
+    /// The vault holds one file (`path`), not a folder's contents.
+    pub is_file: bool,
+}
 
 /// The default vault for a folder: a sibling named `<folder>.lockbox`.
 pub fn default_vault_for(folder: &Path) -> Result<PathBuf> {
@@ -148,28 +159,35 @@ impl Vault {
         &self.key
     }
 
-    /// Writes the encrypted `info` file holding the original folder path.
-    pub fn write_info(&self, original: &Path) -> Result<()> {
+    /// Writes the encrypted `info` file holding the original folder's path,
+    /// or with `is_file`, the path of the one file the vault holds.
+    pub fn write_info(&self, original: &Path, is_file: bool) -> Result<()> {
         let path = original
             .to_str()
-            .ok_or_else(|| anyhow!("the folder's path isn't valid Unicode"))?;
-        let plain = format!("{INFO_PREFIX}{path}\n");
+            .ok_or_else(|| anyhow!("the path {} isn't valid Unicode", original.display()))?;
+        let prefix = if is_file {
+            FILE_INFO_PREFIX
+        } else {
+            INFO_PREFIX
+        };
+        let plain = format!("{prefix}{path}\n");
         let encrypted = file::encrypt_bytes(&self.key, plain.as_bytes())?;
         fsutil::write_atomic(&self.root.join(INFO_FILE), &encrypted)
     }
 
-    /// The folder's original path, from the `info` file.
+    /// The original folder's path, or the locked file's, from the `info`
+    /// file.
     pub fn read_info(&self) -> Result<PathBuf> {
+        Ok(self.read_original()?.path)
+    }
+
+    /// What the vault was locked from: a folder, or one file.
+    pub fn read_original(&self) -> Result<Original> {
         let path = self.root.join(INFO_FILE);
         let bytes = fs::read(&path).with_context(|| format!("can't read {}", path.display()))?;
         let plain = file::decrypt_bytes(&self.key, &bytes)
             .with_context(|| format!("{} is damaged", path.display()))?;
-        let text = std::str::from_utf8(&plain).map_err(|_| anyhow!("info file is damaged"))?;
-        let original = text
-            .strip_prefix(INFO_PREFIX)
-            .and_then(|rest| rest.strip_suffix('\n'))
-            .ok_or_else(|| anyhow!("info file is damaged"))?;
-        Ok(PathBuf::from(original))
+        parse_info(&plain).ok_or_else(|| anyhow!("info file is damaged"))
     }
 
     /// The folder holding the entries of vault folder `dir`.
@@ -318,6 +336,23 @@ impl Vault {
 }
 
 /// Opens a vault file for decryption.
+/// Reads an `info` file's plain text.
+fn parse_info(plain: &[u8]) -> Option<Original> {
+    let text = std::str::from_utf8(plain).ok()?;
+    let (rest, is_file) = match text.strip_prefix(INFO_PREFIX) {
+        Some(rest) => (rest, false),
+        None => (text.strip_prefix(FILE_INFO_PREFIX)?, true),
+    };
+    let path = rest.strip_suffix('\n')?;
+    if path.is_empty() || path.contains('\n') {
+        return None;
+    }
+    Some(Original {
+        path: PathBuf::from(path),
+        is_file,
+    })
+}
+
 pub fn open_encrypted(key: &VaultKey, path: &Path) -> Result<file::DecryptReader<File>> {
     let f = File::open(path).with_context(|| format!("can't open {}", path.display()))?;
     file::DecryptReader::new(key, f).with_context(|| format!("{} is damaged", path.display()))
@@ -446,3 +481,27 @@ pub fn hash_plain(path: &Path) -> Result<[u8; 32]> {
 
 /// Buffer size for copying file contents.
 pub const COPY_BUF: usize = 256 * 1024;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn info_says_whether_the_vault_holds_a_folder_or_one_file() {
+        let folder = parse_info(b"lockbox info 1\npath=C:\\Taxes\n").unwrap();
+        assert_eq!(folder.path, PathBuf::from("C:\\Taxes"));
+        assert!(!folder.is_file);
+        let file = parse_info(b"lockbox info 1\nfile=C:\\Docs\\report.pdf\n").unwrap();
+        assert_eq!(file.path, PathBuf::from("C:\\Docs\\report.pdf"));
+        assert!(file.is_file);
+        for bad in [
+            &b"lockbox info 1\npath=C:\\Taxes"[..],
+            b"lockbox info 1\nfile=\n",
+            b"lockbox info 2\npath=C:\\Taxes\n",
+            b"lockbox info 1\npath=a\nb\n",
+            b"\xff",
+        ] {
+            assert_eq!(parse_info(bad), None);
+        }
+    }
+}

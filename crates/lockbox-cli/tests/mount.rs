@@ -239,3 +239,38 @@ fn a_killed_mount_keeps_the_old_or_new_version() {
     ok(&env.run(&["unlock", "--extract", &v], &format!("{PASSWORD}\n")));
     assert!(folder.join("hello.txt").is_file());
 }
+
+#[test]
+fn a_locked_file_opens_on_a_drive_letter_and_saves_back() {
+    if !winfsp_available() {
+        return;
+    }
+    let env = Env::new();
+    let file = env.path("notes.txt");
+    fs::write(&file, b"first draft").unwrap();
+    ok(&env.lock(&file, "key.txt"));
+    assert!(!file.exists());
+    let vault = env.path("notes.txt.lockbox");
+    let v = vault.to_str().unwrap().to_string();
+
+    // It prints the file's path on the drive, and --at-folder can't put a
+    // folder where the file was, so it opens on a drive letter too.
+    for extra in [&[][..], &["--at-folder"][..]] {
+        let (mut child, shown) = unlock(&env, &v, extra);
+        let text = shown.to_str().unwrap().to_string();
+        assert!(
+            text.len() == 12 && text.ends_with(":\\notes.txt"),
+            "opened at {text}"
+        );
+        assert_eq!(fs::read(&shown).unwrap(), b"first draft");
+        assert!(!file.exists(), "nothing appears where the file was");
+        fs::write(&shown, b"second draft").unwrap();
+        // Locking the file's own path closes it.
+        ok(&env.run(&["lock", file.to_str().unwrap()], ""));
+        assert!(wait_for_exit(&mut child).success());
+        wait_until_gone(&shown);
+    }
+
+    ok(&env.run(&["unlock", "--extract", &v], &format!("{PASSWORD}\n")));
+    assert_eq!(fs::read(&file).unwrap(), b"second draft");
+}

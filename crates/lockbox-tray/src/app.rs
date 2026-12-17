@@ -68,7 +68,8 @@ pub enum Action {
     /// Close the vault on a worker thread (`opener::close`), then call
     /// [`App::close_finished`].
     Close { vault: PathBuf },
-    /// Show this folder or drive in Explorer.
+    /// Show this folder or drive in Explorer, or open this file in its
+    /// program (a vault that holds one file).
     ShowFolder(String),
     /// Ask for the path of a vault to add, then call [`App::add_vault`].
     AskVaultPath { problem: Option<String> },
@@ -935,9 +936,15 @@ impl App {
         let v = &mut self.vaults[i];
         match result {
             Ok(at) => {
-                v.state = VaultState::Open(Some(at));
+                v.state = VaultState::Open(Some(at.clone()));
                 if std::mem::take(&mut v.close_when_open) || self.quitting || self.installing {
                     return self.lock_one(i);
+                }
+                // A vault that holds one file opens where that file is
+                // (`Z:\report.pdf`): open the file, as double-clicking it
+                // would, unless several vaults opened at once.
+                if !v.in_batch && Path::new(&at).is_file() {
+                    return vec![Action::ShowFolder(at)];
                 }
                 vec![]
             }
@@ -1174,6 +1181,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::HashSet;
+    use std::fs;
 
     /// Fakes the disk and the mounts.
     #[derive(Default)]
@@ -1278,6 +1286,23 @@ mod tests {
         }
         assert_eq!(Command::from_id(0), None);
         assert_eq!(Command::from_id(2000 + 6), None);
+    }
+
+    #[test]
+    fn a_vault_that_holds_one_file_opens_that_file() {
+        let s = setup();
+        let mut app = app(&s);
+        let file = s.dir.path().join("report.pdf");
+        fs::write(&file, b"%PDF").unwrap();
+        let at = file.display().to_string();
+        app.command(Command::Unlock(0));
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        let actions = app.open_finished(&s.a, Ok(at.clone()));
+        assert!(
+            matches!(&actions[..], [Action::ShowFolder(p)] if *p == at),
+            "{actions:?}"
+        );
+        assert_eq!(app.vaults()[0].state, VaultState::Open(Some(at)));
     }
 
     #[test]

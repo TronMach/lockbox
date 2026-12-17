@@ -5,7 +5,7 @@
 ; Installs for the person running it, without administrator rights, into %LOCALAPPDATA%\Programs\Lockbox.
 ; WinFsp, which opens vaults as drives, installs for the whole computer, so when it's missing (or older than 2.1)
 ; Setup runs WinFsp's own installer, which asks for an administrator once.
-; Two choices, both on by default: "Lock with Lockbox" and "Unlock with Lockbox" on folders' right-click menu
+; Two choices, both on by default: "Lock with Lockbox" on files' and folders' right-click menu and "Unlock with Lockbox" on vaults'
 ; (`lockbox menu add`), and starting the tray at sign-in (HKCU Run value "Lockbox", the same one the tray's
 ; "Start when I sign in" sets).
 ; Uninstalling removes the programs, the menu and the Run value. WinFsp, the vaults, the vault list and the
@@ -53,7 +53,7 @@ CloseApplications=no
 RestartApplications=no
 
 [Tasks]
-Name: "menu"; Description: "Add ""Lock with Lockbox"" and ""Unlock with Lockbox"" to folders' right-click menu"
+Name: "menu"; Description: "Add ""Lock with Lockbox"" and ""Unlock with Lockbox"" to the right-click menu"
 Name: "startup"; Description: "Start Lockbox when I sign in"
 
 [Files]
@@ -78,6 +78,7 @@ const
   RunName = 'Lockbox';
   LockVerb = 'Software\Classes\Directory\shell\Lockbox.Lock';
   UnlockVerb = 'Software\Classes\Directory\shell\Lockbox.Unlock';
+  FileLockVerb = 'Software\Classes\*\shell\Lockbox.Lock';
   TrayMutex = 'Local\LockboxTray';
   // WinFsp 2.1, the version Lockbox's WinFsp bindings are built for.
   WinFspMinimum = $00020001;
@@ -222,6 +223,18 @@ begin
     Log(Format('lockbox menu %s failed (%d)', [Verb, Code]));
 end;
 
+{ An update from the tray keeps the menu on or off, but adds it again when it's on, so it gains what
+  this version's menu has. }
+procedure RefreshMenu();
+var
+  Code: Integer;
+begin
+  if RegKeyExists(HKCU, LockVerb) then
+    if not Exec(ExpandConstant('{app}\lockbox.exe'), 'menu add', '', SW_HIDE, ewWaitUntilTerminated, Code) or
+        (Code <> 0) then
+      Log(Format('lockbox menu add failed (%d)', [Code]));
+end;
+
 procedure SetStartup();
 begin
   if WizardIsTaskSelected('startup') then
@@ -234,7 +247,9 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
     { An update from the tray keeps the choices the person has made since installing. }
-    if not FromTray() then begin
+    if FromTray() then
+      RefreshMenu()
+    else begin
       SetMenu();
       SetStartup();
     end;
@@ -268,6 +283,7 @@ begin
   if CurUninstallStep = usUninstall then begin
     RegDeleteKeyIncludingSubkeys(HKCU, LockVerb);
     RegDeleteKeyIncludingSubkeys(HKCU, UnlockVerb);
+    RegDeleteKeyIncludingSubkeys(HKCU, FileLockVerb);
     RegDeleteValue(HKCU, RunKey, RunName);
   end;
 end;

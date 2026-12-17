@@ -1,5 +1,6 @@
-//! `lockbox menu add | remove | status`: "Lock with Lockbox" and "Unlock
-//! with Lockbox" on folders' right-click menu (`lockbox_vault::shell`).
+//! `lockbox menu add | remove | status`: "Lock with Lockbox" on files' and
+//! folders' right-click menu and "Unlock with Lockbox" on vaults'
+//! (`lockbox_vault::shell`).
 //!
 //! The menu runs this `lockbox.exe` and the `lockbox-tray.exe` beside it.
 //! The installer runs `lockbox menu add`; running it from a build folder
@@ -23,8 +24,8 @@ pub fn add() -> Result<()> {
     }
     Registry::from_env().add_menu(&lockbox, &tray)?;
     println!(
-        "Added \"Lock with Lockbox\" and \"Unlock with Lockbox\" to folders' right-click menu \
-         (on Windows 11, under Show more options)."
+        "Added \"Lock with Lockbox\" to files' and folders' right-click menu and \"Unlock with \
+         Lockbox\" to vaults' (on Windows 11, under Show more options)."
     );
     Ok(())
 }
@@ -32,7 +33,7 @@ pub fn add() -> Result<()> {
 #[cfg(windows)]
 pub fn remove() -> Result<()> {
     lockbox_vault::shell::Registry::from_env().remove_menu()?;
-    println!("Removed Lockbox from folders' right-click menu.");
+    println!("Removed Lockbox from the right-click menu.");
     Ok(())
 }
 

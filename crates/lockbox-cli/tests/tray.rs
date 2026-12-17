@@ -653,3 +653,38 @@ fn unlock_all_opens_each_vault_on_its_own_drive_letter() {
     tray.choose(Command::Exit);
     thread.join().unwrap().unwrap();
 }
+
+#[test]
+fn unlocking_a_locked_file_opens_the_file() {
+    if !winfsp_available() {
+        return;
+    }
+    let _mounts = one_mount_at_a_time();
+    let env = Env::new();
+    let file = env.path("budget.txt");
+    fs::write(&file, b"rent, food").unwrap();
+    ok(&env.lock(&file, "key.txt"));
+    let config = env.path("config");
+    let vault = env.path("budget.txt.lockbox");
+
+    let answers = Answers::default();
+    answers
+        .passwords
+        .lock()
+        .unwrap()
+        .push_back(PASSWORD.to_string());
+    let (tray, thread) = start_tray(&config, &answers, None);
+    // The right-click menu on the vault.
+    assert!(tray.send_unlock(&vault), "the tray didn't take the path");
+    let at = wait_open(&tray);
+    assert!(at.ends_with(":\\budget.txt"), "opened at {at}");
+    assert_eq!(fs::read(&at).unwrap(), b"rent, food");
+    // The file itself is opened, as double-clicking it would.
+    tray.wait_for(WAIT, |_| !answers.shown.lock().unwrap().is_empty())
+        .unwrap_or_else(|| panic!("nothing was opened: {:?}", tray.snapshot()));
+    assert_eq!(*answers.shown.lock().unwrap(), vec![at.clone()]);
+
+    tray.choose(Command::Exit);
+    thread.join().unwrap().unwrap();
+    assert!(!lockbox_mount::is_mounted(&vault));
+}

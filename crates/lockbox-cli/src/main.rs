@@ -1,15 +1,16 @@
 //! `lockbox`: the command-line tool for Lockbox vaults.
 //!
 //! - `lockbox lock <folder>` encrypts a folder into a vault (by default
-//!   `<folder>.lockbox` beside it) and removes the plain folder.
+//!   `<folder>.lockbox` beside it) and removes the plain folder;
+//!   `lockbox lock <file>` does the same for one file.
 //! - `lockbox unlock <vault>` opens it, on a drive letter or where the
 //!   folder was, for reading and changing until `lockbox lock`, the tray app
 //!   or Ctrl+C closes it; `lockbox unlock --extract <vault>`
 //!   decrypts it back into a folder and removes the vault.
 //! - `lockbox vaults` lists the vaults the tray app shows and sets where
 //!   each one opens.
-//! - `lockbox menu add` puts "Lock with Lockbox" and "Unlock with Lockbox"
-//!   on folders' right-click menu (Windows).
+//! - `lockbox menu add` puts "Lock with Lockbox" on files' and folders'
+//!   right-click menu, and "Unlock with Lockbox" on vaults' (Windows).
 //! - `lockbox passwd`, `lockbox recover` and `lockbox verify` change the
 //!   password, reset it with the recovery key, and check every chunk.
 //!
@@ -39,8 +40,8 @@ use clap::{Parser, Subcommand};
 #[command(
     name = "lockbox",
     version,
-    about = "Encrypts folders into vaults.",
-    long_about = "Encrypts folders into vaults. Without the password or the recovery key, \
+    about = "Encrypts folders and files into vaults.",
+    long_about = "Encrypts folders and files into vaults. Without the password or the recovery key, \
                   a vault's files can't be recovered: there is no back door."
 )]
 struct Cli {
@@ -50,14 +51,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Encrypt a folder into a vault and remove the plain folder, or close
-    /// a vault that's open as a drive.
+    /// Encrypt a folder or a file into a vault and remove the plain one, or
+    /// close a vault that's open as a drive.
     ///
     /// Running it again after an interruption finishes the lock.
     Lock {
-        /// The folder to lock (or the vault, to close it if it's open).
+        /// The folder or file to lock (or the vault, to close it if it's
+        /// open).
         folder: PathBuf,
-        /// Where to put the vault (default: `<folder>.lockbox` beside it).
+        /// Where to put the vault (default: `<name>.lockbox` beside it).
         #[arg(long, value_name = "VAULT")]
         vault: Option<PathBuf>,
         /// Use an existing recovery key (24 words) instead of making a new one,
@@ -79,14 +81,16 @@ enum Command {
         windows: bool,
     },
     /// Open a vault on a drive letter or where its folder was (needs
-    /// WinFsp), or with --extract, decrypt it back into a normal folder.
+    /// WinFsp), or with --extract, decrypt it back into a normal folder
+    /// (or file).
     ///
     /// Without --extract, the vault stays open until `lockbox lock` on it,
     /// the tray app, or Ctrl+C here. Changes made to its files are saved
     /// into the vault. It opens where `lockbox vaults open-at` says, or on
-    /// the highest free drive letter.
+    /// the highest free drive letter. A vault that holds one file always
+    /// opens on a drive letter, and prints the file's path there.
     Unlock {
-        /// The vault, or the folder it was locked from.
+        /// The vault, or the folder or file it was locked from.
         vault: PathBuf,
         /// Decrypt the files back into a normal folder and remove the vault.
         #[arg(long)]
@@ -100,6 +104,7 @@ enum Command {
         #[arg(long, conflicts_with = "extract")]
         at_folder: bool,
         /// Where to put the files (default: the folder it was locked from).
+        /// For a vault that holds one file: the file's new path.
         #[arg(long, value_name = "FOLDER", requires = "extract")]
         to: Option<PathBuf>,
     },
@@ -129,8 +134,8 @@ enum Command {
         #[command(subcommand)]
         command: VaultsCommand,
     },
-    /// "Lock with Lockbox" and "Unlock with Lockbox" on folders'
-    /// right-click menu (Windows; the installer adds them).
+    /// "Lock with Lockbox" on files' and folders' right-click menu, and
+    /// "Unlock with Lockbox" on vaults' (Windows; the installer adds them).
     Menu {
         #[command(subcommand)]
         command: MenuCommand,
@@ -295,9 +300,26 @@ fn show_outcome(name: &str, result: &Result<bool>, locked: Option<&lock::Outcome
         (
             Ok(_),
             Some(lock::Outcome::Locked {
+                is_file: true,
+                vault,
+                ..
+            }),
+        ) => notice(
+            &title,
+            "Locked",
+            &format!(
+                "{name} is now in the vault {}.\n\nTo open it, right-click the vault and choose \
+                 Unlock with Lockbox (on Windows 11, under Show more options).",
+                vault.display()
+            ),
+        ),
+        (
+            Ok(_),
+            Some(lock::Outcome::Locked {
                 files,
                 folders,
                 vault,
+                ..
             }),
         ) => notice(
             &title,
