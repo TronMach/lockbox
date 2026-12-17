@@ -32,6 +32,8 @@ jobs:
           gh release view "v$version" 2>$null
           if ($LASTEXITCODE -eq 0) { throw "v$version is already released; raise the version in Cargo.toml first" }
           "VERSION=$version" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
+          # gh's "not found" above left a failing exit code, which would fail this step.
+          exit 0
       - name: Build the setup
         shell: pwsh
         run: ./tools/package.ps1
