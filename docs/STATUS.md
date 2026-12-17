@@ -227,7 +227,7 @@ Worth knowing when comparing runs: a difference of a couple of characters in the
 
 Known limits, as found by this milestone:
 
-- **Big files:** every save writes a whole new encrypted copy and reads it back. About 4 s for a 256 MiB file on CI's disk. Fine for documents and source trees; slow for a database or a virtual machine disk that saves often. A later milestone could save only the changed chunks (needs a format with per-chunk versions).
+- **Big files:** every save writes a whole new encrypted copy and reads it back. About 4 s for a 256 MiB file on CI's disk. Fine for documents and source trees; slow for a database or a virtual machine disk that saves often. Fixed for files of 64 MiB or more on 2026-12-17: they're saved in place (see "Faster saves of big files").
 - A rename or delete onto a file that's open (including memory-mapped) is refused (`rename_mmap_test`); NTFS allows some of these. git and the editors tried here don't need it.
 - Attributes (read-only, hidden), security descriptors, alternate data streams and links (reparse points) aren't kept, as planned. git sees that links can't be made and writes them as plain files (`core.symlinks=false`); the load test clones with that setting on both sides.
 - A kill or crash during a save loses that save (the old version stays) even though the program's close returned success; see "Kill loop".
@@ -345,6 +345,25 @@ A vault on a USB drive works like one on the PC's own drive, and on any PC that 
 - FAT32 and exFAT don't journal folder changes as NTFS does. Lockbox's journal still finishes or rolls back an interrupted lock, but ejecting before removing (which Windows' default "Quick removal" for USB drives makes less important) is the safe habit.
 
 Tests: `volume.rs` (drive letters from Windows' unit mask, the FAT32 limit, drive roots); `config.rs` (`volume=` saved, read, and an unreadable one ignored); `app.rs` with drives as folders (a vault found under another letter by its serial number and not mistaken for another drive's vault of the same name; a new drive's vault added once, with a notice, and an open vault's drive letter skipped; removing a drive locks only the vaults on it and says when each is locked, or that one didn't; a vault pulled out while open says so once); on Windows with WinFsp, `mount.rs` (a vault whose header disappears closes itself, and what was saved is there afterwards) and `tray.rs` (a drive letter made with `subst` stands in for a USB drive: another PC's empty tray adds the vault from it and opens it, and the same folder under another letter moves the entry). Ejecting a real USB drive needs a real one, so it's a check on the PC.
+
+### Faster saves of big files (2026-12-17)
+
+A save of a big file now writes only the chunks that changed into the file where it is, instead of a whole new encrypted copy. A 1-byte change to a 10 GB file writes one 64 KiB chunk and a small table, not 10 GB.
+
+- **Which files:** a file of 64 MiB or more when it's saved becomes "updatable" (`UPDATABLE_FROM` in `lockbox_vault::updates`). A new file written in one go switches as it grows past that size, re-encrypting the under-64 MiB written so far; an existing smaller file switches on the save that takes it past the size. Smaller files are saved as before: a whole new copy, read back, then swapped in.
+- **Format:** an updatable file has file header version 2 (same 22 bytes and chunk layout as version 1; the version is in every chunk's associated data, so chunks of the two kinds can't be mixed). Beside it, in the vault's `t/` folder, is its chunk table `t/<file id>.lbt`: the size, and the 16-byte tag of every chunk, sealed with an HMAC under a key of its own (`lockbox_core::table`, label "lockbox v1 chunk table"). The table is found by the file id in the header, so renames don't touch it. Lengths in the folder listing work out as before.
+- **Why the table:** each chunk is authenticated on its own, so without it someone with the vault folder could put back a chunk from an earlier version of the same file and it would decrypt. A reader now refuses any chunk whose tag isn't the table's, so a file only ever reads as the version last saved.
+- **How a save in place goes:** the changed chunks are encrypted into a scratch file `t/<id>.<random>.tmp` and read back; the list of where each goes, the file's path in the vault and the new sealed table are added at its end; it's flushed, then renamed to `t/<id>.redo`. That rename is the commit. Then each chunk is checked again and written into the file, the length set, the file flushed, the table replaced, and the redo removed.
+- **After a crash:** a scratch file that was never renamed is thrown away (the old version stands). A redo that was committed is finished when the drive opens (`VaultFs::finish_interrupted_saves`, beside removing stray temporary files), when the file is next opened, and by `lockbox unlock --extract` and `lockbox verify` (when the vault isn't open). Finishing writes the same bytes again, so it's safe to stop and start it any number of times.
+- Deleting a file, or replacing it with a rename, removes its table; `unlock --extract` removes the `t/` folder with the vault.
+
+Tests: `table.rs` (round trip, any flipped byte refused, wrong count or file id, cut tables; an updatable file reads only with its table, and a chunk from an earlier version spliced in is refused); `updates.rs` (writing in place changes only the chunk's bytes; growing and cutting; a save stopped at each step and then recovered reads as the old or the new version, never a mix; a redo for another file or a damaged one refused; paths in a redo checked); `in_place.rs` through the drive's file system (a change rewrites only its chunk; growing, cutting with gaps, cut and grown in one save; a save stopped right after its commit is finished on the next open or by the mount; a scratch file without a commit is thrown away; an old chunk put back and a missing table are refused; deletes and renames remove tables; small files switch as they grow); the fuzz target `chunk_table`. A debug build reads `LOCKBOX_TEST_UPDATABLE_FROM` to lower the size, for tests of the real drive on Windows.
+
+Known limits:
+- A save that rewrites most of an updatable file (a program that writes the whole file again) writes the changed data twice, once into the scratch file and once into the file. A whole-copy save would be faster there; for databases and disk images, which change a little at a time, the in-place save is far faster.
+- `lockbox lock` still writes files in the version 1 format; a big one switches on its first save in the open vault.
+- A crash between replacing a file and removing a table it no longer needs leaves a harmless unused table in `t/`.
+- Not yet measured on the PC: the load test (`docs/load-test.md`) with a big file edited in place.
 
 ## Next: milestone 9, moving real files
 

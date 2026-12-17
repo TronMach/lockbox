@@ -27,6 +27,10 @@ pub fn run(path: &Path) -> Result<bool> {
     let password = prompt::password()?;
     let mut vault = Vault::open(&root, password.as_bytes())?;
     drop(password);
+    // While it's open as a drive, the drive finishes them.
+    if !lockbox_mount::is_mounted(&root) {
+        crate::extract::finish_saves(&vault);
+    }
     let report = check(&mut vault)?;
 
     for note in &report.notes {

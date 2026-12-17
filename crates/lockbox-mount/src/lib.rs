@@ -108,6 +108,12 @@ pub fn mount_and_wait(fs: VaultFs, at: MountAt, on_mounted: impl FnOnce(&str)) -
                 "removed {removed} unsaved temporary file(s) left by an earlier crash"
             ));
         }
+        let finished = fs.finish_interrupted_saves();
+        if finished > 0 {
+            fs.report_problem(&format!(
+                "finished {finished} save(s) an earlier crash stopped partway"
+            ));
+        }
         let header = fs.vault_root().join(lockbox_vault::vault::HEADER_FILE);
         let mount = Mount::new(fs, at)?;
         signal.catch_ctrl_c();

@@ -18,6 +18,21 @@
 //! The one chunk being written is kept in memory and encrypted when writing
 //! moves to another chunk, so a program writing small pieces in order
 //! doesn't re-encrypt a chunk per piece. Nothing plain ever goes to disk.
+//!
+//! **Big files are saved in place.** A file that is updatable (see
+//! `lockbox_vault::updates`) keeps its file ID, and its draft is a scratch
+//! file in the vault's `t` folder holding only the chunks that changed,
+//! packed one after another. Saving encrypts the changed chunks in their
+//! final form, reads them back, adds the list of them and the new chunk
+//! table, flushes it, and renames it to the file's redo log: from then on
+//! the new version is the saved one. The chunks are then written over the
+//! old ones and the table replaced ([`lockbox_vault::updates::apply`]). A
+//! save of a 1 GB file that changed one chunk writes about 64 KiB twice,
+//! instead of a whole new gigabyte.
+//!
+//! A file that isn't updatable yet becomes one when a draft of it starts at
+//! [`lockbox_vault::updates::UPDATABLE_FROM`] bytes or more: that save is a
+//! whole new copy, as above, with an updatable header and a table.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -27,9 +42,12 @@ use std::time::SystemTime;
 
 use lockbox_core::VaultKey;
 use lockbox_core::file::{
-    CHUNK_SIZE, ENCRYPTED_CHUNK_SIZE, FILE_HEADER_LEN, FileCipher, FileHeader, encrypted_len,
+    CHUNK_OVERHEAD, CHUNK_SIZE, ENCRYPTED_CHUNK_SIZE, FILE_HEADER_LEN, FileCipher, FileHeader,
+    TAG_LEN, encrypted_len, tag_of,
 };
+use lockbox_core::table::ChunkTable;
 use lockbox_vault::fsutil;
+use lockbox_vault::updates::{self, RedoChunk};
 use lockbox_vault::vault::TMP_SUFFIX;
 use zeroize::Zeroizing;
 
@@ -37,10 +55,7 @@ use crate::fs::{FsError, OpenFile};
 
 const CHUNK: u64 = CHUNK_SIZE as u64;
 
-/// How many chunks a file of `size` bytes has (an empty file has one).
-fn chunk_count(size: u64) -> u64 {
-    size.div_ceil(CHUNK).max(1)
-}
+use lockbox_core::file::chunk_count;
 
 /// The plain length of chunk `index` in a file of `size` bytes.
 fn chunk_len(index: u64, size: u64) -> usize {
@@ -61,10 +76,41 @@ fn damaged(e: impl std::fmt::Display) -> FsError {
     FsError::Damaged(e.to_string())
 }
 
+/// Where a draft keeps its chunks.
+enum Layout {
+    /// A whole new file beside the entry, chunks at their final places.
+    Whole,
+    /// Only changed chunks, packed in a scratch file, for an updatable file.
+    InPlace {
+        /// The saved version's size and chunk tags.
+        saved_size: u64,
+        saved_tags: Vec<[u8; TAG_LEN]>,
+        /// Where each stored chunk is in the scratch file.
+        places: HashMap<u64, u64>,
+        /// The end of the space given out so far.
+        next: u64,
+    },
+}
+
+/// What a save did.
+pub struct Saved {
+    /// The plain size.
+    pub size: u64,
+    /// The modified time.
+    pub modified: SystemTime,
+    /// A problem that didn't stop the save (it will be finished later).
+    pub note: Option<String>,
+}
+
 /// A new version of a file, being written.
 pub struct Draft {
     tmp_path: PathBuf,
-    file: File,
+    file: Option<File>,
+    header: FileHeader,
+    layout: Layout,
+    /// A whole-copy draft of a file that isn't updatable becomes one when
+    /// it grows to this size.
+    updatable_from: u64,
     cipher: FileCipher,
     /// The saved version, for chunks that haven't changed.
     source: Option<OpenFile>,
@@ -86,30 +132,62 @@ pub struct Draft {
 }
 
 impl Draft {
-    /// Starts a new version of the entry at `target`, whose saved contents
-    /// are `source` (`None` for a new or emptied file) of `size` bytes.
+    /// Starts a new version of the entry at `target` in the vault at `root`,
+    /// whose saved contents are `source` (`None` for a new or emptied file)
+    /// of `size` bytes. A file that isn't updatable becomes one if `size`
+    /// is at least `updatable_from`.
     pub fn new(
         key: &VaultKey,
+        root: &Path,
         target: &Path,
         source: Option<OpenFile>,
         size: u64,
+        updatable_from: u64,
     ) -> Result<Self, FsError> {
-        let header = FileHeader::generate().map_err(damaged)?;
-        let mut random = [0u8; 8];
-        getrandom::fill(&mut random).map_err(|e| FsError::Io(io::Error::other(e.to_string())))?;
-        let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let tmp_path = fsutil::with_suffix(target, &format!(".{hex}{TMP_SUFFIX}"));
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        file.write_all(&header.to_bytes())?;
+        let in_place = source.as_ref().and_then(|s| s.table().cloned());
+        let (header, layout, tmp_path, file) = if let Some(table) = in_place {
+            let header = *source.as_ref().expect("has a table").header();
+            let tmp_path = updates::new_scratch_path(root, &header.file_id).map_err(io_err)?;
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            let layout = Layout::InPlace {
+                saved_size: size,
+                saved_tags: table.tags,
+                places: HashMap::new(),
+                next: 0,
+            };
+            (header, layout, tmp_path, file)
+        } else {
+            let header = if size >= updatable_from {
+                FileHeader::generate_updatable()
+            } else {
+                FileHeader::generate()
+            }
+            .map_err(damaged)?;
+            let mut random = [0u8; 8];
+            getrandom::fill(&mut random)
+                .map_err(|e| FsError::Io(io::Error::other(e.to_string())))?;
+            let hex: String = random.iter().map(|b| format!("{b:02x}")).collect();
+            let tmp_path = fsutil::with_suffix(target, &format!(".{hex}{TMP_SUFFIX}"));
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
+            file.write_all(&header.to_bytes())?;
+            (header, Layout::Whole, tmp_path, file)
+        };
         let source_len = if source.is_some() { size } else { 0 };
         Ok(Self {
             tmp_path,
-            file,
+            file: Some(file),
             cipher: FileCipher::new(key, &header),
+            header,
+            layout,
+            updatable_from,
             source,
             source_len,
             size,
@@ -125,14 +203,43 @@ impl Draft {
         self.size
     }
 
+    fn file(&mut self) -> io::Result<&mut File> {
+        self.file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("this draft was already saved"))
+    }
+
+    /// Where stored chunk `index` is in the draft file.
+    fn place_of(&self, index: u64) -> u64 {
+        match &self.layout {
+            Layout::Whole => slot(index),
+            Layout::InPlace { places, .. } => places[&index],
+        }
+    }
+
+    /// Where chunk `index` goes in the draft file, giving it a place if it
+    /// has none yet.
+    fn place_for(&mut self, index: u64) -> u64 {
+        match &mut self.layout {
+            Layout::Whole => slot(index),
+            Layout::InPlace { places, next, .. } => *places.entry(index).or_insert_with(|| {
+                let at = *next;
+                *next += ENCRYPTED_CHUNK_SIZE as u64;
+                at
+            }),
+        }
+    }
+
     /// Reads chunk `index` as it is now, from the draft or the saved
     /// version, cut or padded with zeros to its length at the current size.
     fn load(&mut self, index: u64) -> Result<Zeroizing<Vec<u8>>, FsError> {
         let want = chunk_len(index, self.size);
         let mut buf = if let Some(&(len, last)) = self.stored.get(&index) {
-            let mut encrypted = vec![0u8; len + lockbox_core::file::CHUNK_OVERHEAD];
-            self.file.seek(SeekFrom::Start(slot(index)))?;
-            self.file.read_exact(&mut encrypted)?;
+            let mut encrypted = vec![0u8; len + CHUNK_OVERHEAD];
+            let at = self.place_of(index);
+            let file = self.file()?;
+            file.seek(SeekFrom::Start(at))?;
+            file.read_exact(&mut encrypted)?;
             self.cipher
                 .decrypt_chunk(index, last, &encrypted)
                 .map_err(|_| {
@@ -176,8 +283,10 @@ impl Draft {
             .cipher
             .encrypt_chunk(index, last, plain)
             .map_err(damaged)?;
-        self.file.seek(SeekFrom::Start(slot(index)))?;
-        self.file.write_all(&encrypted)?;
+        let at = self.place_for(index);
+        let file = self.file()?;
+        file.seek(SeekFrom::Start(at))?;
+        file.write_all(&encrypted)?;
         self.stored.insert(index, (plain.len(), last));
         Ok(())
     }
@@ -278,40 +387,125 @@ impl Draft {
         if let Some((i, plain)) = self.dirty.as_mut() {
             plain.resize(chunk_len(*i, size), 0);
         }
+        if matches!(self.layout, Layout::Whole)
+            && !self.header.updatable
+            && size >= self.updatable_from
+        {
+            self.become_updatable()?;
+        }
         self.written = SystemTime::now();
         Ok(())
     }
 
-    /// Saves the draft over `target`: see the module comment. On success
-    /// the draft is gone and the saved file's plain size and modified time
-    /// are returned. On failure nothing replaced `target`, and the draft
-    /// can be saved again.
-    pub fn commit(&mut self, key: &VaultKey, target: &Path) -> Result<(u64, SystemTime), FsError> {
+    /// Switches a whole-copy draft to an updatable header, as a new file
+    /// written in one go grows big: re-encrypts the chunks stored so far
+    /// (less than the size it switches at) under the new header.
+    fn become_updatable(&mut self) -> Result<(), FsError> {
+        // The same file id, so the same key; the version in each chunk's
+        // associated data keeps the two headers' chunks apart.
+        let header = FileHeader {
+            file_id: self.header.file_id,
+            updatable: true,
+        };
+        let cipher = self.cipher.for_header(&header).map_err(damaged)?;
+        let mut stored: Vec<(u64, (usize, bool))> =
+            self.stored.iter().map(|(&i, &v)| (i, v)).collect();
+        stored.sort_unstable_by_key(|&(i, _)| i);
+        let old = std::mem::replace(&mut self.cipher, cipher);
+        for (index, (len, last)) in stored {
+            let at = slot(index);
+            let mut encrypted = vec![0u8; len + CHUNK_OVERHEAD];
+            let file = self.file()?;
+            file.seek(SeekFrom::Start(at))?;
+            file.read_exact(&mut encrypted)?;
+            let plain = old.decrypt_chunk(index, last, &encrypted).map_err(|_| {
+                FsError::Damaged(format!(
+                    "chunk {index} of the unsaved copy {} failed authentication",
+                    self.tmp_path.display()
+                ))
+            })?;
+            let encrypted = self
+                .cipher
+                .encrypt_chunk(index, last, &plain)
+                .map_err(damaged)?;
+            let file = self.file()?;
+            file.seek(SeekFrom::Start(at))?;
+            file.write_all(&encrypted)?;
+        }
+        let file = self.file()?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header.to_bytes())?;
+        self.header = header;
+        Ok(())
+    }
+
+    /// Saves the draft over `target`, the entry in the vault at `root`: see
+    /// the module comment. On success the draft is spent. On failure before
+    /// the new version was committed, nothing changed and the draft can be
+    /// saved again. `apply` false stops a save in place right after its
+    /// commit (for tests: the state a crash would leave).
+    pub fn commit(
+        &mut self,
+        key: &VaultKey,
+        root: &Path,
+        target: &Path,
+        apply: bool,
+    ) -> Result<Saved, FsError> {
         self.flush_dirty()?;
-        let count = chunk_count(self.size);
-        let todo: Vec<u64> = (0..count)
+        match self.layout {
+            Layout::Whole => self.commit_whole(key, root, target),
+            Layout::InPlace { .. } => self.commit_in_place(key, root, target, apply),
+        }
+    }
+
+    /// Chunks of the final version not in their final form in the draft.
+    fn not_final(&self, chunks: impl Iterator<Item = u64>, count: u64) -> Vec<u64> {
+        chunks
             .filter(|&index| {
                 let want = chunk_len(index, self.size);
                 let last = index + 1 == count;
                 self.stored.get(&index) != Some(&(want, last))
             })
-            .collect();
+            .collect()
+    }
+
+    fn commit_whole(
+        &mut self,
+        key: &VaultKey,
+        root: &Path,
+        target: &Path,
+    ) -> Result<Saved, FsError> {
+        let count = chunk_count(self.size);
+        let todo = self.not_final(0..count, count);
         for batch in todo.chunks(BATCH_CHUNKS) {
             self.encrypt_batch(batch, count)?;
         }
-        self.file.set_len(encrypted_len(self.size))?;
-        if let Some(t) = self.set_modified {
-            self.file.set_modified(t)?;
+        let size = self.size;
+        let set_modified = self.set_modified;
+        let file = self.file()?;
+        file.set_len(encrypted_len(size))?;
+        if let Some(t) = set_modified {
+            file.set_modified(t)?;
         }
-        self.file.sync_all()?;
+        file.sync_all()?;
 
         // Never replace a good file with one that doesn't read back.
-        let len = check_read_back(key, &self.tmp_path)
+        let (len, tags) = check_read_back(key, &self.tmp_path)
             .map_err(|e| FsError::Damaged(format!("the new version doesn't read back: {e}")))?;
         if len != self.size {
             return Err(FsError::Damaged(
                 "the new version has the wrong length".into(),
             ));
+        }
+        // An updatable file's table goes first: the file is never there
+        // without it.
+        if self.header.updatable {
+            let table = ChunkTable {
+                file_id: self.header.file_id,
+                size: self.size,
+                tags,
+            };
+            updates::write_table(root, key, &table).map_err(io_err)?;
         }
 
         // Windows can't replace a file that's open, so let the old version
@@ -320,14 +514,137 @@ impl Draft {
         drop(source);
         if let Err(e) = fsutil::replace(&self.tmp_path, target) {
             if self.source_len > 0 {
-                self.source = Some(OpenFile::open(key, target)?);
+                self.source = Some(OpenFile::open(key, root, target)?);
             }
             return Err(e.into());
         }
         let modified = std::fs::metadata(target)
             .and_then(|m| m.modified())
             .unwrap_or_else(|_| SystemTime::now());
-        Ok((self.size, self.set_modified.unwrap_or(modified)))
+        Ok(Saved {
+            size: self.size,
+            modified: self.set_modified.unwrap_or(modified),
+            note: None,
+        })
+    }
+
+    fn commit_in_place(
+        &mut self,
+        key: &VaultKey,
+        root: &Path,
+        target: &Path,
+        apply: bool,
+    ) -> Result<Saved, FsError> {
+        let (saved_size, saved_tags) = match &self.layout {
+            Layout::InPlace {
+                saved_size,
+                saved_tags,
+                ..
+            } => (*saved_size, saved_tags.clone()),
+            Layout::Whole => unreachable!("only called in place"),
+        };
+        let size = self.size;
+        let count = chunk_count(size);
+        let saved_count = chunk_count(saved_size);
+        // A chunk can stay as it is on disk if it wasn't written, has the
+        // same length and "last" mark, and all of it is still the saved
+        // version's (not cut away and grown back as zeros).
+        let unchanged = |index: u64| {
+            let len = chunk_len(index, size);
+            !self.stored.contains_key(&index)
+                && index < saved_count
+                && len == chunk_len(index, saved_size)
+                && (index + 1 == count) == (index + 1 == saved_count)
+                && index * CHUNK + len as u64 <= self.source_len
+        };
+        let changed: Vec<u64> = (0..count).filter(|&i| !unchanged(i)).collect();
+        let mut tags: Vec<[u8; TAG_LEN]> = (0..count)
+            .map(|i| saved_tags.get(i as usize).copied().unwrap_or([0; TAG_LEN]))
+            .collect();
+        let todo = self.not_final(changed.iter().copied(), count);
+        for batch in todo.chunks(BATCH_CHUNKS) {
+            self.encrypt_batch(batch, count)?;
+        }
+
+        // Read the changed chunks back before they count.
+        let list: Vec<RedoChunk> = changed
+            .iter()
+            .map(|&index| RedoChunk {
+                index,
+                pos: self.place_of(index),
+                len: (chunk_len(index, size) + CHUNK_OVERHEAD) as u32,
+            })
+            .collect();
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("this draft was already saved"))?;
+        file.sync_all()?;
+        let checked = check_chunks(&self.cipher, file, &list, count)
+            .map_err(|e| FsError::Damaged(format!("the changes don't read back: {e}")))?;
+        for (c, tag) in list.iter().zip(checked) {
+            tags[c.index as usize] = tag;
+        }
+        let table = ChunkTable {
+            file_id: self.header.file_id,
+            size,
+            tags,
+        };
+
+        // The redo log: the chunks, then which is where and the new table.
+        let entry = updates::path_in_vault(root, target).map_err(io_err)?;
+        let trailer = updates::redo_trailer(&entry, &table.seal(key), &list);
+        let Layout::InPlace { next, .. } = self.layout else {
+            unreachable!()
+        };
+        let file = self.file()?;
+        file.seek(SeekFrom::Start(next))?;
+        file.write_all(&trailer)?;
+        file.set_len(next + trailer.len() as u64)?;
+        file.sync_all()?;
+        // Committed once renamed: the scratch file is the redo log now.
+        let redo = updates::redo_path(root, &self.header.file_id);
+        self.file = None;
+        if let Err(e) = fsutil::replace(&self.tmp_path, &redo) {
+            // Not committed: keep the draft so it can be saved again.
+            self.file = Some(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&self.tmp_path)?,
+            );
+            return Err(e.into());
+        }
+        lockbox_vault::fsutil::crash_point();
+        // The saved version's handle isn't needed any more, and on Windows
+        // it's best closed before the file is written.
+        self.source = None;
+
+        let note = if apply {
+            match updates::apply(root, key, Some(target), &redo) {
+                Ok(()) => {
+                    if let Some(t) = self.set_modified {
+                        OpenOptions::new()
+                            .write(true)
+                            .open(target)
+                            .and_then(|f| f.set_modified(t))?;
+                    }
+                    None
+                }
+                // Saved all the same: the next read of the file finishes it.
+                Err(e) => Some(format!("saved, but not finished writing yet: {e:#}")),
+            }
+        } else {
+            Some("stopped after the commit".into())
+        };
+        let modified = std::fs::metadata(target)
+            .and_then(|m| m.modified())
+            .unwrap_or_else(|_| SystemTime::now());
+        Ok(Saved {
+            size,
+            modified: self.set_modified.unwrap_or(modified),
+            note,
+        })
     }
 
     /// Brings the chunks in `batch` (ascending) into their final form:
@@ -343,9 +660,11 @@ impl Draft {
         let mut inputs = Vec::with_capacity(batch.len());
         for &index in batch {
             let from = if let Some(&(len, last)) = self.stored.get(&index) {
-                let mut encrypted = vec![0u8; len + lockbox_core::file::CHUNK_OVERHEAD];
-                self.file.seek(SeekFrom::Start(slot(index)))?;
-                self.file.read_exact(&mut encrypted)?;
+                let mut encrypted = vec![0u8; len + CHUNK_OVERHEAD];
+                let at = self.place_of(index);
+                let file = self.file()?;
+                file.seek(SeekFrom::Start(at))?;
+                file.read_exact(&mut encrypted)?;
                 From::Draft(encrypted, last)
             } else if index * CHUNK < self.source_len {
                 let len = (self.source_len - index * CHUNK).min(CHUNK) as usize;
@@ -400,8 +719,10 @@ impl Draft {
         let outputs = in_parallel(&inputs, work)?;
 
         for ((index, _), encrypted) in inputs.iter().zip(outputs) {
-            self.file.seek(SeekFrom::Start(slot(*index)))?;
-            self.file.write_all(&encrypted)?;
+            let at = self.place_for(*index);
+            let file = self.file()?;
+            file.seek(SeekFrom::Start(at))?;
+            file.write_all(&encrypted)?;
             self.stored
                 .insert(*index, (chunk_len(*index, size), *index + 1 == count));
         }
@@ -411,8 +732,12 @@ impl Draft {
     /// Throws the draft away.
     pub fn discard(self) {
         let Self { file, tmp_path, .. } = self;
-        drop(file);
-        let _ = std::fs::remove_file(tmp_path);
+        // Spent (`file` is `None`): the scratch file is a redo log now, or
+        // gone; leave it.
+        if let Some(file) = file {
+            drop(file);
+            let _ = std::fs::remove_file(tmp_path);
+        }
     }
 }
 
@@ -453,9 +778,9 @@ fn in_parallel<T: Sync, R: Send>(
 }
 
 /// Reads the saved draft back from disk and decrypts every chunk, several
-/// at a time; returns its plain length. Same check as
+/// at a time; returns its plain length and the chunks' tags. Same check as
 /// `lockbox_vault::vault::check_encrypted`, only spread over threads.
-fn check_read_back(key: &VaultKey, path: &Path) -> Result<u64, FsError> {
+fn check_read_back(key: &VaultKey, path: &Path) -> Result<(u64, Vec<[u8; TAG_LEN]>), FsError> {
     let mut file = File::open(path)?;
     let encrypted = file.metadata()?.len();
     let size = lockbox_core::file::plain_len(encrypted)
@@ -465,12 +790,13 @@ fn check_read_back(key: &VaultKey, path: &Path) -> Result<u64, FsError> {
     let header = FileHeader::from_bytes(&header).map_err(damaged)?;
     let cipher = FileCipher::new(key, &header);
     let count = chunk_count(size);
+    let mut tags = Vec::with_capacity(count as usize);
     let mut index = 0;
     while index < count {
         let end = (index + BATCH_CHUNKS as u64).min(count);
         let mut raw = Vec::with_capacity((end - index) as usize);
         for i in index..end {
-            let mut buf = vec![0u8; chunk_len(i, size) + lockbox_core::file::CHUNK_OVERHEAD];
+            let mut buf = vec![0u8; chunk_len(i, size) + CHUNK_OVERHEAD];
             file.read_exact(&mut buf)?;
             raw.push((i, buf));
         }
@@ -480,7 +806,40 @@ fn check_read_back(key: &VaultKey, path: &Path) -> Result<u64, FsError> {
                 .map(|_| ())
                 .map_err(|_| FsError::Damaged(format!("chunk {i} failed authentication")))
         })?;
+        tags.extend(raw.iter().map(|(_, buf)| tag_of(buf)));
         index = end;
     }
-    Ok(size)
+    Ok((size, tags))
+}
+
+/// Reads the listed chunks of a draft back and decrypts them, several at a
+/// time; returns their tags.
+fn check_chunks(
+    cipher: &FileCipher,
+    file: &mut File,
+    list: &[RedoChunk],
+    count: u64,
+) -> Result<Vec<[u8; TAG_LEN]>, FsError> {
+    let mut tags = Vec::with_capacity(list.len());
+    for batch in list.chunks(BATCH_CHUNKS) {
+        let mut raw = Vec::with_capacity(batch.len());
+        for c in batch {
+            let mut buf = vec![0u8; c.len as usize];
+            file.seek(SeekFrom::Start(c.pos))?;
+            file.read_exact(&mut buf)?;
+            raw.push((c.index, buf));
+        }
+        in_parallel(&raw, |(i, buf)| {
+            cipher
+                .decrypt_chunk(*i, *i + 1 == count, buf)
+                .map(|_| ())
+                .map_err(|_| FsError::Damaged(format!("chunk {i} failed authentication")))
+        })?;
+        tags.extend(raw.iter().map(|(_, buf)| tag_of(buf)));
+    }
+    Ok(tags)
+}
+
+fn io_err(e: anyhow::Error) -> FsError {
+    FsError::Io(io::Error::other(format!("{e:#}")))
 }

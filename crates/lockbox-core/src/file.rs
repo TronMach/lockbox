@@ -19,6 +19,16 @@
 //! A reader treats the chunk that ends the data as the last one. If the data
 //! was cut at a chunk boundary, that chunk was written as "not last" and
 //! fails authentication.
+//!
+//! **Updatable files** (header version 2, [`FileHeader::updatable`]) have the
+//! same layout, but are changed in place: only the chunks that changed are
+//! written again, under the same file ID. So that a chunk from an earlier
+//! version can't be put back in its place (it would still authenticate),
+//! such a file has a [`ChunkTable`](crate::table::ChunkTable) kept beside it:
+//! the tag of every chunk, authenticated with a key of its own. A reader
+//! refuses any chunk whose tag isn't the one in the table. The version byte
+//! is part of every chunk's associated data, so a file can't be passed off
+//! as the other kind.
 
 use std::io::{self, Read, Write};
 
@@ -36,16 +46,21 @@ pub const CHUNK_OVERHEAD: usize = NONCE_LEN + TAG_LEN;
 pub const ENCRYPTED_CHUNK_SIZE: usize = CHUNK_SIZE + CHUNK_OVERHEAD;
 /// Length of the file header.
 pub const FILE_HEADER_LEN: usize = 22;
+/// The header version of an updatable file (see the module comment).
+pub const UPDATABLE_VERSION: u16 = 2;
+/// Length of a chunk's authentication tag, its last bytes.
+pub const TAG_LEN: usize = 16;
 
 const MAGIC: &[u8; 4] = b"LBXF";
 const NONCE_LEN: usize = 24;
-const TAG_LEN: usize = 16;
 
 /// The header at the start of an encrypted file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileHeader {
     /// The file's random ID; its key is derived from it.
     pub file_id: FileId,
+    /// Changed in place, with a chunk table (header version 2).
+    pub updatable: bool,
 }
 
 impl FileHeader {
@@ -53,6 +68,15 @@ impl FileHeader {
     pub fn generate() -> Result<Self> {
         Ok(Self {
             file_id: FileId::generate()?,
+            updatable: false,
+        })
+    }
+
+    /// A header for an updatable file, with a new random file ID.
+    pub fn generate_updatable() -> Result<Self> {
+        Ok(Self {
+            file_id: FileId::generate()?,
+            updatable: true,
         })
     }
 
@@ -60,7 +84,12 @@ impl FileHeader {
     pub fn to_bytes(&self) -> [u8; FILE_HEADER_LEN] {
         let mut out = [0u8; FILE_HEADER_LEN];
         out[..4].copy_from_slice(MAGIC);
-        out[4..6].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+        let version = if self.updatable {
+            UPDATABLE_VERSION
+        } else {
+            FORMAT_VERSION
+        };
+        out[4..6].copy_from_slice(&version.to_le_bytes());
         out[6..].copy_from_slice(&self.file_id.0);
         out
     }
@@ -74,13 +103,16 @@ impl FileHeader {
             return Err(Error::Malformed("encrypted file header is too short"));
         }
         let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-        if version != FORMAT_VERSION {
-            return Err(Error::UnsupportedVersion(version));
-        }
+        let updatable = match version {
+            FORMAT_VERSION => false,
+            UPDATABLE_VERSION => true,
+            _ => return Err(Error::UnsupportedVersion(version)),
+        };
         let mut id = [0u8; 16];
         id.copy_from_slice(&bytes[6..FILE_HEADER_LEN]);
         Ok(Self {
             file_id: FileId(id),
+            updatable,
         })
     }
 }
@@ -100,6 +132,20 @@ impl FileCipher {
             header: header.to_bytes(),
             cipher: XChaCha20Poly1305::new_from_slice(file_key.as_ref()).expect("key is 32 bytes"),
         }
+    }
+
+    /// The cipher for the same file under `header`, which must have the
+    /// same file id (the key comes from it): for a file switched to an
+    /// updatable header while it's first written.
+    pub fn for_header(&self, header: &FileHeader) -> Result<Self> {
+        let now = FileHeader::from_bytes(&self.header)?;
+        if now.file_id != header.file_id {
+            return Err(Error::Malformed("a different file"));
+        }
+        Ok(Self {
+            header: header.to_bytes(),
+            cipher: self.cipher.clone(),
+        })
     }
 
     /// Encrypts chunk number `index`. `plain` must be [`CHUNK_SIZE`] bytes
@@ -166,6 +212,21 @@ impl FileCipher {
     ) -> Vec<u8> {
         self.seal(nonce, index, last, plain)
     }
+}
+
+/// How many chunks a file of `plain_len` bytes has (an empty file has one).
+pub fn chunk_count(plain_len: u64) -> u64 {
+    plain_len.div_ceil(CHUNK_SIZE as u64).max(1)
+}
+
+/// The authentication tag of an encrypted chunk: its last [`TAG_LEN`]
+/// bytes (all zeros for something too short to be a chunk).
+pub fn tag_of(encrypted_chunk: &[u8]) -> [u8; TAG_LEN] {
+    let mut tag = [0u8; TAG_LEN];
+    if encrypted_chunk.len() >= CHUNK_OVERHEAD {
+        tag.copy_from_slice(&encrypted_chunk[encrypted_chunk.len() - TAG_LEN..]);
+    }
+    tag
 }
 
 /// Encrypted size of a file with `plain_len` plain bytes.
@@ -299,6 +360,8 @@ pub struct DecryptReader<R: Read> {
     pos: usize,
     index: u64,
     state: ReadState,
+    /// An updatable file's chunk tags, from its table.
+    tags: Option<Vec<[u8; TAG_LEN]>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -309,11 +372,31 @@ enum ReadState {
 }
 
 impl<R: Read> DecryptReader<R> {
-    /// Reads the file header from `inner` and prepares to decrypt.
-    pub fn new(key: &VaultKey, mut inner: R) -> io::Result<Self> {
+    /// Reads the file header from `inner` and prepares to decrypt. Refuses
+    /// an updatable file, which needs its table ([`DecryptReader::with_table`]).
+    pub fn new(key: &VaultKey, inner: R) -> io::Result<Self> {
+        Self::with_table(key, inner, None)
+    }
+
+    /// Like [`DecryptReader::new`], for a file that may be updatable: then
+    /// `table` must be its table, and every chunk must have the tag the
+    /// table holds.
+    pub fn with_table(
+        key: &VaultKey,
+        mut inner: R,
+        table: Option<&crate::table::ChunkTable>,
+    ) -> io::Result<Self> {
         let mut header = [0u8; FILE_HEADER_LEN];
         let got = read_up_to(&mut inner, &mut header)?;
         let header = FileHeader::from_bytes(&header[..got])?;
+        let tags = match (header.updatable, table) {
+            (false, _) => None,
+            (true, None) => {
+                return Err(Error::Malformed("the file's chunk table is missing").into());
+            }
+            (true, Some(t)) if t.file_id != header.file_id => return Err(Error::Tampered.into()),
+            (true, Some(t)) => Some(t.tags.clone()),
+        };
         Ok(Self {
             inner,
             cipher: FileCipher::new(key, &header),
@@ -322,6 +405,7 @@ impl<R: Read> DecryptReader<R> {
             pos: 0,
             index: 0,
             state: ReadState::Reading,
+            tags,
         })
     }
 
@@ -340,6 +424,18 @@ impl<R: Read> DecryptReader<R> {
             return Err(Error::Tampered.into());
         }
         let take = self.pending.len().min(ENCRYPTED_CHUNK_SIZE);
+        if let Some(tags) = &self.tags {
+            let expected = usize::try_from(self.index)
+                .ok()
+                .and_then(|i| tags.get(i))
+                .ok_or(Error::Tampered)?;
+            let ends_here = usize::try_from(self.index + 1).is_ok_and(|n| n == tags.len());
+            if !crate::table::same_tag(&tag_of(&self.pending[..take]), expected)
+                || last != ends_here
+            {
+                return Err(Error::Tampered.into());
+            }
+        }
         let plain = self
             .cipher
             .decrypt_chunk(self.index, last, &self.pending[..take])?;

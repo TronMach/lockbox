@@ -73,6 +73,7 @@ pub fn run(path: &Path, to: Option<&Path>) -> Result<()> {
     let password = prompt::password()?;
     let mut vault = Vault::open(&root, password.as_bytes())?;
     drop(password);
+    finish_saves(&vault);
     let state = journal::read(&root, vault.key())?.unwrap_or_default();
     // Once every file is out (`cleanup`), the info file may be gone already.
     let is_file = !state.cleanup && vault.read_original()?.is_file;
@@ -368,6 +369,12 @@ fn remove_vault(root: &Path, journal: Journal) -> Result<()> {
         fs::remove_dir_all(&dirs).with_context(|| format!("can't remove {}", dirs.display()))?;
         crash_point();
     }
+    let tables = lockbox_vault::updates::tables_dir(root);
+    if tables.exists() {
+        fs::remove_dir_all(&tables)
+            .with_context(|| format!("can't remove {}", tables.display()))?;
+        crash_point();
+    }
     fsutil::remove_file(&root.join(vault::INFO_FILE))?;
     crash_point();
     fsutil::remove_file(&root.join(vault::HEADER_FILE))?;
@@ -384,4 +391,19 @@ fn remove_vault(root: &Path, journal: Journal) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Finishes the saves of big files a crash stopped partway, so every file
+/// reads as its last saved version. Only while the vault isn't open.
+pub fn finish_saves(vault: &Vault) {
+    let done = lockbox_vault::updates::recover(&vault.root, vault.key());
+    if done.finished > 0 {
+        eprintln!(
+            "Finished {} save(s) that an earlier crash stopped partway.",
+            done.finished
+        );
+    }
+    for problem in done.problems {
+        eprintln!("Warning: {problem}");
+    }
 }

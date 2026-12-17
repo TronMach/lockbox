@@ -13,6 +13,8 @@
 //!     <hash>.lbs.dir     ... or such a folder
 //!     <hash>.lbs.name    ... and that long encrypted name
 //!     *.tmp              left by an interrupted write; ignored
+//!   t/                   chunk tables of big files saved in place, and
+//!                        their redo logs (see `updates`)
 //! ```
 //!
 //! `<name>` is `NameCipher::encrypt` of the plain name within its folder.
@@ -353,9 +355,27 @@ fn parse_info(plain: &[u8]) -> Option<Original> {
     })
 }
 
+/// Opens a vault file for reading. A big file saved in place is read with
+/// its chunk table (from the vault that holds it).
 pub fn open_encrypted(key: &VaultKey, path: &Path) -> Result<file::DecryptReader<File>> {
-    let f = File::open(path).with_context(|| format!("can't open {}", path.display()))?;
-    file::DecryptReader::new(key, f).with_context(|| format!("{} is damaged", path.display()))
+    use std::io::{Seek, SeekFrom};
+    let mut f = File::open(path).with_context(|| format!("can't open {}", path.display()))?;
+    let mut header = [0u8; file::FILE_HEADER_LEN];
+    let got = f.read(&mut header).unwrap_or(0);
+    let table = match file::FileHeader::from_bytes(&header[..got]) {
+        Ok(h) if h.updatable => {
+            let root = crate::updates::root_of(path)
+                .ok_or_else(|| anyhow!("{} isn't in a vault", path.display()))?;
+            Some(
+                crate::updates::read_table(&root, key, &h)
+                    .with_context(|| format!("{} is damaged", path.display()))?,
+            )
+        }
+        _ => None,
+    };
+    f.seek(SeekFrom::Start(0))?;
+    file::DecryptReader::with_table(key, f, table.as_ref())
+        .with_context(|| format!("{} is damaged", path.display()))
 }
 
 impl Vault {

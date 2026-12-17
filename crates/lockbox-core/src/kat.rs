@@ -92,6 +92,7 @@ fn file_cipher() -> FileCipher {
         &vault_key(),
         &FileHeader {
             file_id: FileId(seq(0x90)),
+            updatable: false,
         },
     )
 }
