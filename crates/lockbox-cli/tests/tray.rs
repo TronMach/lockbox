@@ -589,3 +589,67 @@ fn the_tray_checks_for_and_downloads_an_update() {
     }
     assert!(server.requests.lock().unwrap().contains(&setup_path));
 }
+
+#[test]
+fn unlock_all_opens_each_vault_on_its_own_drive_letter() {
+    if !winfsp_available() {
+        return;
+    }
+    let _mounts = one_mount_at_a_time();
+    let env = Env::new();
+    for (name, key) in [("Taxes", "taxes-key.txt"), ("Photos", "photos-key.txt")] {
+        let folder = env.path(name);
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join(format!("{name}.txt")), name.as_bytes()).unwrap();
+        ok(&env.lock(&folder, key));
+    }
+    let config = env.path("config");
+    let answers = Answers::default();
+    answers
+        .passwords
+        .lock()
+        .unwrap()
+        .push_back(PASSWORD.to_string());
+    let (tray, thread) = start_tray(&config, &answers, None);
+    assert_eq!(tray.snapshot().vaults.len(), 2);
+
+    // One password for both; they open at the same moment.
+    tray.choose(Command::UnlockAll);
+    let s = tray
+        .wait_for(WAIT, |s| {
+            s.vaults
+                .iter()
+                .all(|(_, st)| matches!(st, VaultState::Open(Some(_))))
+        })
+        .unwrap_or_else(|| panic!("both didn't open: {:?}", tray.snapshot()));
+    let at: Vec<String> = s
+        .vaults
+        .iter()
+        .map(|(_, st)| match st {
+            VaultState::Open(Some(at)) => at.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_ne!(at[0], at[1], "two vaults on one drive letter");
+    // Each letter shows its own vault's files.
+    for (path, st) in &s.vaults {
+        let VaultState::Open(Some(at)) = st else {
+            unreachable!()
+        };
+        let name = lockbox_vault::config::display_name(path);
+        assert_eq!(
+            fs::read(Path::new(at).join(format!("{name}.txt"))).unwrap(),
+            name.as_bytes()
+        );
+    }
+    let asked = answers.asked.lock().unwrap().clone();
+    assert_eq!(asked, [("Unlock 2 vaults".to_string(), None)]);
+
+    tray.choose(Command::LockAll);
+    tray.wait_for(WAIT, |s| {
+        s.vaults.iter().all(|(_, st)| *st == VaultState::Locked)
+    })
+    .unwrap_or_else(|| panic!("both didn't lock: {:?}", tray.snapshot()));
+    tray.choose(Command::Exit);
+    thread.join().unwrap().unwrap();
+}
