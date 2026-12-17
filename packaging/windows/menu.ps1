@@ -14,8 +14,10 @@
 param(
     [Parameter(Mandatory)][ValidateSet('Add', 'Remove', 'Trust', 'Status')][string]$Action,
     # Lockbox's install folder, where the package's files (lockbox_menu.dll, lockbox-tray.exe) are.
-    [string]$Folder = $PSScriptRoot
+    [string]$Folder
 )
+# Windows PowerShell 5.1 leaves $PSScriptRoot empty in param() defaults, so the default is set here.
+if (-not $Folder) { $Folder = $PSScriptRoot }
 
 $ErrorActionPreference = 'Stop'
 $Name = 'Lockbox.Menu'

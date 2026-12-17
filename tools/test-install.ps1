@@ -72,6 +72,36 @@ Add-Type -Namespace LockboxTest -Name Win -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode)]
 public static extern System.IntPtr FindWindowW(string cls, string title);
 '@
+Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+namespace LockboxTest {
+    public static class Windows {
+        delegate bool EnumProc(IntPtr hwnd, IntPtr lparam);
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc proc, IntPtr lparam);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+        [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr hwnd, StringBuilder text, int max);
+        // The titles of a process's top-level windows, visible ones marked.
+        public static List<string> Of(int pid) {
+            var titles = new List<string>();
+            EnumWindows((hwnd, _) => {
+                uint owner;
+                GetWindowThreadProcessId(hwnd, out owner);
+                if (owner == (uint)pid) {
+                    var text = new StringBuilder(256);
+                    GetWindowTextW(hwnd, text, text.Capacity);
+                    titles.Add((IsWindowVisible(hwnd) ? "visible: " : "hidden: ") + text);
+                }
+                return true;
+            }, IntPtr.Zero);
+            return titles;
+        }
+    }
+}
+'@
 function Wait-Window([string]$Title, [int]$Seconds = 60) {
     $deadline = (Get-Date).AddSeconds($Seconds)
     while ((Get-Date) -lt $deadline) {
@@ -167,7 +197,9 @@ try {
     Set-Content -Path (Join-Path $rel 'latest\download\latest.txt') -Encoding ascii -NoNewline `
         -Value "version=$newer`nsetup=$setupName`nsha256=$sha`n"
     $port = 8765
-    $server = Start-Process -FilePath python -PassThru -WindowStyle Hidden -ArgumentList @(
+    $serverLog = Join-Path $work 'server.log'
+    $server = Start-Process -FilePath python -PassThru -WindowStyle Hidden -RedirectStandardError $serverLog `
+        -RedirectStandardOutput (Join-Path $work 'server-out.log') -ArgumentList @(
         '-m', 'http.server', "$port", '--bind', '127.0.0.1', '--directory', "`"$serve`"")
     try {
         # Turned off since installing: the update must leave it off.
@@ -181,7 +213,19 @@ try {
         $env:LOCKBOX_UPDATE_URL = $null
         # It checks 5 seconds after starting, downloads, and with no vault
         # open starts the setup and exits.
-        Check ($tray.WaitForExit(180000)) 'the tray handed over to the setup and exited'
+        if (-not $tray.WaitForExit(180000)) {
+            # What the tray is waiting on: its windows, what it fetched, what it saved.
+            Write-Host "The tray's windows:"
+            [LockboxTest.Windows]::Of($tray.Id) | ForEach-Object { Write-Host "  $_" }
+            Write-Host 'Requests to the local releases:'
+            if (Test-Path $serverLog) { Get-Content $serverLog | ForEach-Object { Write-Host "  $_" } }
+            Write-Host 'The updates folder:'
+            Get-ChildItem -Force $updates -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "  $($_.Name) $($_.Length)" }
+            $list = Join-Path $env:APPDATA 'Lockbox'
+            Get-ChildItem -Force $list -ErrorAction SilentlyContinue | Where-Object { -not $_.PSIsContainer -and $_.Length -lt 16kb } |
+                ForEach-Object { Write-Host "--- $($_.Name)"; Get-Content $_.FullName | ForEach-Object { Write-Host "  $_" } }
+            Check $false 'the tray handed over to the setup and exited'
+        }
         $old = $tray.Id
         $tray = $null
     } finally {
