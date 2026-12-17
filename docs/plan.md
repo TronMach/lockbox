@@ -1,4 +1,4 @@
-# Plan: a File Lock Pro replacement in Rust
+# Plan: a folder locker in Rust
 
 Written 2026-12-10. Working name: **Lockbox** (change it any time).
 
@@ -8,12 +8,12 @@ Written 2026-12-10. Working name: **Lockbox** (change it any time).
 
 - **Locked:** the folder is gone from Explorer. Its files sit on disk only as encrypted data, protected by the master password.
 - **Unlocked:** the folder reappears in the same place, and programs read and write it normally. The app encrypts and decrypts on the fly through **WinFsp**, a mature, signed, open-source file system driver that Cryptomator, rclone and SSHFS-Win use.
-- **Why this avoids the blue screens:** File Lock Pro's `FileLock.sys` is a filter that sits in the path of every file operation on the PC, so one bug crashes Windows. In this design all of our code runs in user mode: a bug crashes the Lockbox app, not Windows, and only the vault's own files are affected. WinFsp is still a kernel driver, but it only serves its own drives and folders, not every disk, and it's actively maintained (a 2026 beta shipped a security fix).
-- **Better security than hiding:** File Lock Pro's "hide" only works while its driver is running. Booting another OS or pulling the drive shows everything. Lockbox encrypts, so the files stay unreadable even then.
+- **Why this avoids blue screens:** folder lockers built on a kernel filter driver sit in the path of every file operation on the PC, so one bug crashes Windows. In this design all of our code runs in user mode: a bug crashes the Lockbox app, not Windows, and only the vault's own files are affected. WinFsp is still a kernel driver, but it only serves its own drives and folders, not every disk, and it's actively maintained (a 2026 beta shipped a security fix).
+- **Better security than hiding:** a driver-based "hide" only works while its driver is running. Booting another OS or pulling the drive shows everything. Lockbox encrypts, so the files stay unreadable even then.
 
 There's a free tool that already does most of this: **Cryptomator** (open source, uses WinFsp on Windows). It works as a stopgap while Lockbox is built, and its published design is a good reference.
 
-**Before uninstalling File Lock Pro:** unlock or unhide everything in it first. I couldn't check how its uninstaller handles items that are still locked.
+**Before uninstalling an old folder locker:** unlock or unhide everything in it first.
 
 ---
 
@@ -21,7 +21,7 @@ There's a free tool that already does most of this: **Cryptomator** (open source
 
 | Approach | Locks / hides? | Blue screen risk | What it takes |
 |---|---|---|---|
-| **A. Kernel minifilter driver** (how File Lock Pro works) | Hides and blocks access in place | **High.** Our code runs in the kernel on every file operation. Same risk class as `FileLock.sys` | EV certificate, Microsoft Partner Center account, attestation signing for each build, a minifilter "altitude" from Microsoft. Rust support isn't there yet (see below) |
+| **A. Kernel minifilter driver** (how driver-based lockers work) | Hides and blocks access in place | **High.** Our code runs in the kernel on every file operation. Same risk class as any filter driver | EV certificate, Microsoft Partner Center account, attestation signing for each build, a minifilter "altitude" from Microsoft. Rust support isn't there yet (see below) |
 | **B. Encrypted vault + WinFsp mount** (recommended) | Encrypts; the folder disappears when locked and reappears when unlocked | **Low.** Our code is user mode; WinFsp's driver is mature and only serves its own mounts | Install WinFsp once (admin). No driver signing of our own |
 | **C. Encrypt in place, no virtual drive** | Lock = encrypt files and remove originals; unlock = decrypt back | **None.** No driver at all | Simplest. But while unlocked the files are plain on disk, and big folders are slow to lock and unlock |
 | **D. Windows only: ACLs, hidden attribute, EFS** | Weak | None | ACLs and attributes can be undone by the same user or an admin; EFS is tied to the Windows account, not a master password. Fine as extra layers, not on their own |
@@ -44,13 +44,13 @@ So a Rust minifilter would mean hand-written unsafe kernel code with no official
 
 ### Keys and the master password
 
-- **One master password** unlocks every vault, like File Lock Pro.
+- **One master password** unlocks every vault.
 - Each vault gets its own **random 256-bit vault key**. Its header stores that key twice:
   1. wrapped by a key derived from the master password with **Argon2id**
   2. wrapped by a **recovery key**
 - Each vault header is self-contained, so a vault still opens if the app's settings folder is lost.
 - **Changing the password** only rewraps the headers. No file gets re-encrypted.
-- **Argon2id settings:** calibrate on first run to about 1 second on his PC. Never go below RFC 9106's second recommended option (t=3, p=4, 64 MiB). RFC 9106's first option is t=1, p=4, 2 GiB, which a desktop can usually afford. Use a 128-bit random salt and store the settings in the header.
+- **Argon2id settings:** calibrate on first run to about 1 second on the PC. Never go below RFC 9106's second recommended option (t=3, p=4, 64 MiB). RFC 9106's first option is t=1, p=4, 2 GiB, which a desktop can usually afford. Use a 128-bit random salt and store the settings in the header.
 
 ### Encryption
 
@@ -61,7 +61,7 @@ So a Rust minifilter would mean hand-written unsafe kernel code with no official
 
 ### What "hide" protects against vs real encryption
 
-| Threat | File Lock Pro "hide" | Lockbox |
+| Threat | Driver-based "hide" | Lockbox |
 |---|---|---|
 | Someone using the PC while it's locked | Protected | Protected |
 | Booting Linux or a USB stick, or pulling the drive | **Exposed** | Protected (encrypted) |
@@ -77,7 +77,7 @@ So a Rust minifilter would mean hand-written unsafe kernel code with no official
 ### Lost password
 
 - At vault creation, Lockbox shows a **recovery key once**, as 24 words (`bip39` crate) and as a printable page. It's never stored in plain form.
-- **Without the password or the recovery key, the files can't be recovered. There is no back door.** The app says so at setup and asks him to confirm he has saved the key.
+- **Without the password or the recovery key, the files can't be recovered. There is no back door.** The app says so at setup and asks you to confirm you have saved the key.
 
 ### Crash safety (files are never left half-encrypted)
 
@@ -145,7 +145,7 @@ All crates checked on crates.io on 2026-12-10. Versions and last update dates ar
 - A "quick hide" mode using attributes and ACLs only, clearly labeled as not secure.
 - Portable vaults on USB drives.
 - Big-file in-place writes with an undo journal.
-- Code signing through Azure Artifact Signing, so Windows SmartScreen stops warning on downloads. For his own PC, unsigned is fine.
+- Code signing through Azure Artifact Signing, so Windows SmartScreen stops warning on downloads. For personal use, unsigned is fine.
 
 ---
 
@@ -161,13 +161,13 @@ Each milestone ends with tests passing and its own commit.
 6. **Heavy-load gate (must pass before real files go in).** See section 6.
 7. **Tray app and auto-lock.** Password window, vault list, hotkey, lock on screen lock, sleep and idle.
 8. **Right-click menu and installer.**
-9. **Move his real files** from File Lock Pro (already unlocked) into Lockbox, one folder at a time, keeping a backup until each one is verified.
+9. **Move real files** from the old folder locker (already unlocked) into Lockbox, one folder at a time, keeping a backup until each one is verified.
 
 ---
 
-## 6. Testing, including the load that crashed his PC
+## 6. Testing, including heavy load
 
-His PC crashed during builds, git and test runs, so the gate in milestone 5 recreates exactly that inside an unlocked vault:
+Builds, git and test runs are the heaviest everyday load, so the gate in milestone 5 recreates exactly that inside an unlocked vault:
 
 - `git clone` of a large repo (OpenBook), then `git status`, checkout and rebase loops.
 - **OpenBook builds and tests inside the vault:** `dotnet build`, then `tools/run-tests.ps1` with `-Filter` (always through that script, which caps parallel load).

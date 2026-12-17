@@ -120,7 +120,7 @@ pub enum Outcome {
 pub fn run(folder: &Path, vault_path: Option<&Path>, recovery: &RecoveryChoice) -> Result<Outcome> {
     let source = fsutil::absolute(folder)?;
     if vault_path.is_none() && vault::read_header(&source).is_ok() {
-        // He named the vault itself: close it if it's open.
+        // The vault itself was named: close it if it's open.
         if close_if_open(&source)? {
             return Ok(Outcome::Closed(source));
         }

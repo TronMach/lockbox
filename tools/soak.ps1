@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Overnight soak for JohnMark's PC (milestone 6): OpenBook's build and tests
+Overnight soak for a real PC (milestone 6): OpenBook's build and tests
 in a loop inside an open test vault, with the vault locked and unlocked on a
 timer the way the tray app will, watching for blue screens and errors.
 
@@ -33,7 +33,7 @@ param(
     [Parameter(Mandatory)] [string]$Lockbox,
     # Holds the test vault, its config, the logs. Not inside a vault.
     [Parameter(Mandatory)] [string]$Work,
-    # Where to clone OpenBook from the first time (his checkout or the URL).
+    # Where to clone OpenBook from the first time (a local checkout or the URL).
     [Parameter(Mandatory)] [string]$OpenBookRepo,
     # Passed to OpenBook's tools/run-tests.ps1 -Filter.
     [string]$TestFilter = 'FullyQualifiedName~Ledger',

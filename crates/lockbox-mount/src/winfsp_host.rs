@@ -316,7 +316,7 @@ impl FileSystemContext for LockboxFs {
         _security_information: u32,
         _modification_descriptor: ModificationDescriptor,
     ) -> winfsp::Result<()> {
-        // Every entry has the same permissions (only him and SYSTEM);
+        // Every entry has the same permissions (only that user and SYSTEM);
         // changes aren't kept.
         Ok(())
     }

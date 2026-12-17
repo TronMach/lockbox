@@ -50,10 +50,10 @@ Tests (`cargo test -p lockbox-cli`, about a minute, most of it the kill tests):
 ### Format and behaviour decisions (milestone 3)
 
 - **Vault layout** (documented at the top of `vault.rs`): `vault.lockbox` header, `info` (encrypted original path), `journal` (only while unfinished), `d/<2>/<30>/` per folder from `dir_storage_name`. A file entry is its encrypted name holding the encrypted contents; a folder entry is `<name>.dir` holding its encrypted `DirId`; long names are `<hash>.lbs` (`.lbs.dir` for folders) with the full encrypted name in `<hash>.lbs.name`. `*.tmp` files are interrupted writes and are ignored. A folder's storage folder exists even when it's empty, so empty folders come back.
-- **Crash safety.** Lock: encrypt to `.tmp`, flush, read back to the end and compare SHA-256 with the original's, rename into place, journal `file <rel>`, then delete the original. Unlock: decrypt to `<name>.lockbox-tmp`, flush, re-read and compare with the authenticated stream's hash, rename, journal, then delete the vault's copy; a file already at the target is kept, and the vault copy dropped only if identical (otherwise it stops and asks him to move it). When all files are out: journal `cleanup`, delete `d/`, `info`, the header, the journal, the folder. A new vault's header is written last, so a folder without a header holding only `journal`/`info`/`*.tmp` is a lock that moved nothing (or an unlock that moved everything) and is cleared away by the next command.
+- **Crash safety.** Lock: encrypt to `.tmp`, flush, read back to the end and compare SHA-256 with the original's, rename into place, journal `file <rel>`, then delete the original. Unlock: decrypt to `<name>.lockbox-tmp`, flush, re-read and compare with the authenticated stream's hash, rename, journal, then delete the vault's copy; a file already at the target is kept, and the vault copy dropped only if identical (otherwise it stops and asks you to move it). When all files are out: journal `cleanup`, delete `d/`, `info`, the header, the journal, the folder. A new vault's header is written last, so a folder without a header holding only `journal`/`info`/`*.tmp` is a lock that moved nothing (or an unlock that moved everything) and is cleared away by the next command.
 - **Journal**: records of 4-byte length plus `file::encrypt_bytes` of `lock <path>` / `extract <path>` / `file <rel>` / `cleanup`, each flushed. Encrypted so it shows no names; reading it needs the password, which resuming asks for anyway. A torn last record is dropped and cut off; damage before the end is refused.
 - **On Windows a folder can't be flushed**; `sync_dir` is a no-op there and NTFS's ordered metadata log is relied on. Renames use `std::fs::rename` (`MoveFileExW` with replace). Milestone 5 added `fsutil::replace` (`MOVEFILE_WRITE_THROUGH`) for the mount's saves.
-- **Recovery key: one per vault by default** (never stored; a lost paper only exposes one vault). `--use-recovery-key` reuses an existing key so one paper can open all his vaults. A new key is shown once and he types back two random words, or it goes to a file he chose with `--recovery-key-out` (to print, then delete).
+- **Recovery key: one per vault by default** (never stored; a lost paper only exposes one vault). `--use-recovery-key` reuses an existing key so one paper can open all your vaults. A new key is shown once and you type back two random words, or it goes to a file you chose with `--recovery-key-out` (to print, then delete).
 - **Settings file** `%APPDATA%\Lockbox\settings.txt` (or `LOCKBOX_CONFIG_DIR`): the Argon2id settings from the first run's `calibrate(1 s, 1 GiB)`, used for new vaults and new passwords.
 - **Passwords at a terminal** are read without echo (`rpassword`); from a pipe, one line each (scripts, tests).
 - **Kept:** contents, names, empty folders, modified times (the vault file's own modified time carries it, as gocryptfs does). **Not kept:** other timestamps, attributes (read-only, hidden), alternate data streams, ACLs. Read-only originals are deleted after clearing the attribute.
@@ -69,7 +69,7 @@ New crate `crates/lockbox-vault`: `vault.rs` and `fsutil.rs` moved out of the CL
 `crates/lockbox-mount`:
 
 - `fs.rs` (portable, no Windows code): `ReadOnlyFs::new(vault, report)` refuses a vault with a journal ("unfinished lock or unlock"). `lookup(path)` splits on `\` and `/`, tries an exact name, then a case-insensitive one (`to_uppercase`), and tells "not found" (last part) from "path not found" (a folder on the way). `list(node)` decrypts a folder once and caches it; entries whose names don't decrypt, fail `check_plain_name`, have an impossible encrypted length or a damaged folder ID are left out and reported once through the `report` callback. `open(node) -> OpenFile` checks the length and file header; `OpenFile::read_at(offset, buf)` decrypts only the chunks a read touches (the last decrypted chunk is cached) and returns `FsError::Damaged`, never data, when a chunk fails.
-- `win.rs` (Windows, `unsafe` allowed with `// SAFETY:` comments): loads `winfsp-x64.dll` from WinFsp's install folder (`HKLM\SOFTWARE\WOW6432Node\WinFsp`, `InstallDir`) before `winfsp_init`, so no DLL has to sit beside `lockbox.exe`; a missing WinFsp gives an error pointing to https://winfsp.dev/rel/. Security descriptor `O:<user>G:<user>D:P(A;;FA;;;SY)(A;;FA;;;<user>)`: only him and SYSTEM. Picks a free drive letter from Z down to D. A named event `Local\LockboxMount-<vault id in hex>` marks a vault as open: creating it twice fails ("already open"), setting it asks the mount to close, Ctrl+C sets it too.
+- `win.rs` (Windows, `unsafe` allowed with `// SAFETY:` comments): loads `winfsp-x64.dll` from WinFsp's install folder (`HKLM\SOFTWARE\WOW6432Node\WinFsp`, `InstallDir`) before `winfsp_init`, so no DLL has to sit beside `lockbox.exe`; a missing WinFsp gives an error pointing to https://winfsp.dev/rel/. Security descriptor `O:<user>G:<user>D:P(A;;FA;;;SY)(A;;FA;;;<user>)`: only that user and SYSTEM. Picks a free drive letter from Z down to D. A named event `Local\LockboxMount-<vault id in hex>` marks a vault as open: creating it twice fails ("already open"), setting it asks the mount to close, Ctrl+C sets it too.
 - `winfsp_host.rs` (Windows): the `winfsp` crate's `FileSystemContext` over `ReadOnlyFs`. Volume is read-only, case-insensitive and case-preserving, label "Lockbox", serial from the vault ID. Every file and folder has `READONLY` and `NOT_CONTENT_INDEXED`, so Windows Search skips it. Writes, creates, renames and deletes are refused by WinFsp's read-only volume flag.
 - `lib.rs`: `is_mounted(root)`, `request_close(root)` (sets the event and waits up to 30 s for the mount to go; the error mentions files in use), `mount_and_wait(fs, drive, on_mounted)`. On other systems these exist but say mounting needs Windows.
 - `build.rs` in `lockbox-mount` and `lockbox-cli` delay-loads `winfsp-x64.dll` (x86/a64 too), as the `winfsp` crate requires of each final binary. `lockbox-tray` will need the same `build.rs` once it mounts (milestone 7).
@@ -93,12 +93,12 @@ Known limits: the volume reports 0 bytes total and free. Mounting is on a drive 
 
 ## Decisions
 
-- Licence: GPL-3.0-or-later, so the `winfsp` crate (GPL-3.0) can be used in milestone 4. The plan's open choice of MIT through `winfsp_wrs` is closed unless JohnMark reopens it.
+- Licence: GPL-3.0-or-later, so the `winfsp` crate (GPL-3.0) can be used in milestone 4. The plan's open choice of MIT through `winfsp_wrs` is closed unless the owner reopens it.
 - Edition 2024, resolver 3. `Cargo.lock` is committed (the workspace ships binaries).
 - Workspace lints: `unsafe_code = "deny"` and clippy `all` as warnings (CI turns warnings into errors). `lockbox-core` should stay free of `unsafe`. `lockbox-mount` and `lockbox-tray` will need `unsafe` for Windows APIs: allow it in that crate's own code where needed, with a `// SAFETY:` comment.
 - Dependencies are added per crate, not in `[workspace.dependencies]`, until two crates share one.
 - Vault format version starts at 1 (`lockbox_core::FORMAT_VERSION`).
-- Commits and pull requests carry no Claude attribution lines. Merging into `main` is JohnMark's call.
+- Commits and pull requests carry no Claude attribution lines. Merging into `main` is the owner's call.
 
 - Rust 1.88 is the minimum (was 1.85): `ctutils` 0.4.2 had RUSTSEC-2026-0385 (non-constant-time comparisons, used by `digest`), and its fix needs 1.87; `sha2` 0.11.3 needs 1.88.
 - Argon2id, the ciphers and SHA-2 build optimized even in debug (`[profile.dev.package]` in the root `Cargo.toml`), or tests take minutes.
@@ -182,7 +182,7 @@ Changes to the mount:
 - **Mount Manager trial switch:** `LOCKBOX_MOUNT_MANAGER=1` (or `mkdir`, which makes the folder first) mounts through Windows' Mount Manager (`\\.\X:` / `\\.\C:\path`). A trial only, not a setting; it needs administrator rights.
 - New test in `readwrite.rs`: `saving_a_file_of_many_chunks_keeps_every_byte` (150 chunks, changes at chunks 3, 70 and 129, a cut and a write past the end).
 
-Tools for his PC (all in `tools/`): `load-test.ps1` (above; `-Drive X:` or the folder), `soak.ps1` (the overnight loop: work, lock, verify, unlock, repeat, with Event Log and minidump checks), `lockbox-test-helpers.ps1` (shared), `winfsp-tests.ps1`, `mount-manager-trial.ps1`.
+Tools for a real PC (all in `tools/`): `load-test.ps1` (above; `-Drive X:` or the folder), `soak.ps1` (the overnight loop: work, lock, verify, unlock, repeat, with Event Log and minidump checks), `lockbox-test-helpers.ps1` (shared), `winfsp-tests.ps1`, `mount-manager-trial.ps1`.
 
 #### Kill loop
 
@@ -202,7 +202,7 @@ The Mount Manager trial (`mount-manager-trial.ps1`, CI runs as administrator):
 | folder, Mount Manager | ok | ok | ok | ok |
 | folder made first, Mount Manager | fails: "Object Name already exists" | | | |
 
-Mount Manager fixes full paths, but WinFsp only uses it for an administrator, or when the machine setting `HKLM\SOFTWARE\WinFsp\MountUseMountmgrFromFSD` is 1 (WinFsp calls that "not recommended for general use"). Choosing between them is JohnMark's decision for milestone 7 (it changes his machine's settings). The folder must not exist beforehand.
+Mount Manager fixes full paths, but WinFsp only uses it for an administrator, or when the machine setting `HKLM\SOFTWARE\WinFsp\MountUseMountmgrFromFSD` is 1 (WinFsp calls that "not recommended for general use"). Choosing between them was a decision for milestone 7 (it changes the machine's settings). The folder must not exist beforehand.
 
 #### `cargo build` and error 1006: found and fixed (2026-12-12)
 
@@ -237,7 +237,7 @@ Known limits, as found by this milestone:
 
 Built on milestone 6 with the long-path fix (`14c603e`, PR #6's branch).
 
-**Drive letter by default** (JohnMark's choice, 2026-12-11; comparison in the shared notes, `milestone-7-mount-choice.md`): `lockbox unlock <vault>` now opens on a free drive letter. `--at-folder` opens where the folder was, as before, and `--drive X:` picks the letter. A vault can keep its own choice in the vault list (below): `lockbox vaults open-at <vault> folder` (or `drive`, or `X:`). A flag on the command line wins over the list. The folder mount stays an option, not the default, because full paths still fail there (git clone fails at the folder in CI's load test; see "Full paths"). The load test, the kill loop, the soak and the Mount Manager trial pass `--at-folder` where they meant the folder.
+**Drive letter by default** (chosen 2026-12-11; `lockbox unlock <vault>` now opens on a free drive letter. `--at-folder` opens where the folder was, as before, and `--drive X:` picks the letter. A vault can keep its own choice in the vault list (below): `lockbox vaults open-at <vault> folder` (or `drive`, or `X:`). A flag on the command line wins over the list. The folder mount stays an option, not the default, because full paths still fail there (git clone fails at the folder in CI's load test; see "Full paths"). The load test, the kill loop, the soak and the Mount Manager trial pass `--at-folder` where they meant the folder.
 
 **The vault list** (`lockbox-vault/src/config.rs`, `vaults.txt` in the settings folder): every vault `lockbox lock` makes is added, `unlock --extract` removes it, and the tray shows it. `lockbox vaults list | add | remove | open-at`. The format is `[vault]` blocks of `key=value` lines; unknown keys are ignored so a later version can add some. A vault that's moved shows as "missing" (`not found` in the tray) until it's removed or put back. Writes go through `write_settings_file` (temporary file, flush, replace), with no crash points, so the kill tests' counts didn't move.
 
@@ -258,7 +258,7 @@ Built on milestone 6 with the long-path fix (`14c603e`, PR #6's branch).
 
 Tests: `lockbox-vault` config tests (list format, edits, paths compared without case on Windows); `cli.rs` `the_vault_list_keeps_itself_and_can_be_edited`; `mount.rs` now checks the drive-letter default, `--at-folder`, the list's choice and the flag winning over it; 19 unit tests in `lockbox-tray` (menu ids, every trigger, idle once per spell, a lock while opening, exit waiting for closes, refresh following the command line and the disk, settings and shortcut parsing); `lockbox-cli/tests/tray.rs` on Windows: the password window (type, OK, Cancel, the red line), and the tray opening a real vault with a wrong then a right password, then locking it by the shortcut, a screen lock, sleep, from the menu after the command line opened it, and "Lock all and exit". Windows' messages are posted to the tray's window in that test; the real key presses, screen lock and sleep need his PC (below).
 
-**Checked on JohnMark's PC (2026-12-12):** he unlocked a test vault (`TrayTest`) from the tray and it opened on `Z:`; Ctrl+Alt+L locked it; with Lock automatically at 5 minutes it locked by itself when left alone. Win+L and sleep were skipped: Win+L turns off his eye tracker, so PC checks must never use Win+L (CI's tray test covers the screen-lock and sleep messages). The heavy-load steps ran on his PC the same day (a lighter run: drive `V:` only, 20 kills, 5,000 exerciser steps): sections 1 to 3 pass after the long-path fix; the overnight soak (section 4) wasn't run, as the PC can't stay on overnight.
+**Checked on a real PC (2026-12-12):** a test vault was unlocked (`TrayTest`) from the tray and it opened on `Z:`; Ctrl+Alt+L locked it; with Lock automatically at 5 minutes it locked by itself when left alone. Win+L and sleep were skipped on that PC (CI's tray test covers the screen-lock and sleep messages). The heavy-load steps ran on the same PC that day (a lighter run: drive `V:` only, 20 kills, 5,000 exerciser steps): sections 1 to 3 pass after the long-path fix; the overnight soak (section 4) wasn't run, as the PC can't stay on overnight.
 
 ### Milestone 8: right-click menu, installer, tray at sign-in (2026-12-12)
 
@@ -281,7 +281,7 @@ Tests: `lockbox-vault` config tests (list format, edits, paths compared without 
 
 **Decisions:**
 
-- The Lock verb first used the command line in a console; JohnMark found typing passwords he couldn't see, and typing back recovery words, hard with his eye tracker, so it now uses windows (below).
+- The Lock verb first used the command line in a console; typing passwords you can't see, and typing back recovery words, turned out to be hard, so it now uses windows (below).
 - Per-user install, not Program Files: the menu and the `Run` value are per-user anyway, and an elevated install could write them for the administrator's account instead of the person's.
 - Inno Setup 6, as OpenBook's Windows packages use; WiX would need an MSI chain for WinFsp's MSI.
 
@@ -289,7 +289,7 @@ Tests: `shell.rs` unit tests (the commands quote paths; compared without case); 
 
 ### Lock window (2026-12-13)
 
-JohnMark tried Lock with Lockbox in the console: typing a password he couldn't see was hard, and "type word number 7" read as asking for the number. So right-click Lock now asks in windows.
+Trying Lock with Lockbox in the console showed that typing a password you can't see was hard, and "type word number 7" read as asking for the number. So right-click Lock now asks in windows.
 
 **`lockbox lock --windows <folder>`** (the menu's command): the same lock (`lock.rs`, crash-safe journal), with every question in a window (`prompt.rs` switches when `--windows` is on) and the outcome in a window at the end:
 
@@ -300,22 +300,24 @@ JohnMark tried Lock with Lockbox in the console: typing a password he couldn't s
 
 The console still opens beside them (lockbox.exe is a console program) and closes when it's done. Asking for an existing password (finishing an interrupted lock) or an existing recovery key also uses windows.
 
-**`crates/lockbox-ui`**: the windows, shared by the tray and `lockbox`. Everything is sized from Windows' message font a quarter larger, with buttons 2.5 lines high, for the eye tracker. The tray's password window moved here and gained Show password too. `remote.rs` finds these windows from another process and fills them in, for tests.
+**`crates/lockbox-ui`**: the windows, shared by the tray and `lockbox`. Everything is sized from Windows' message font a quarter larger, with buttons 2.5 lines high, so they're easy to hit. The tray's password window moved here and gained Show password too. `remote.rs` finds these windows from another process and fills them in, for tests.
 
 Tests: `choices.rs` unit tests (the right word is offered exactly once among four different words, in a varying place; repeated words are never wrong answers); on Windows, `lockbox-ui/tests/windows.rs` (each window shown and filled in: Show password, both password boxes, the key's 24 numbered words, Show the key again, cancelling, the notice) and `lockbox-cli/tests/lock_windows.rs` (the real `lockbox lock --windows` driven from the test process: empty and different passwords refused, the words read off the window, a wrong word refused, the vault then opened with the password and with the recovery key, and its files back the same; cancelling at the password or the key changes nothing; an error shows in a window).
 
 ## Next: milestone 9, moving real files
 
-**First, a few checks on JohnMark's PC** (about 10 minutes; nothing uses Win+L or needs the PC on overnight):
+**First, a few checks on a real PC** (about 10 minutes; nothing uses Win+L or needs the PC on overnight):
 
-1. Get the setup: from the PR's CI run, Artifacts, `lockbox-setup` (or build it: `powershell -File tools/package.ps1`). If the tray is running, Exit it first. Run `Lockbox-Setup-0.1.0.exe`; SmartScreen may warn, since it isn't signed. WinFsp 2.2 is already on his PC, so no administrator question should come up.
+Done 2026-12-16: steps 1, 2, 3 and 5 passed (the setup, Lock and Unlock with the new windows). Step 4 is still to do.
+
+1. Get the setup: from the PR's CI run, Artifacts, `lockbox-setup` (or build it: `powershell -File tools/package.ps1`). If the tray is running, Exit it first. Run `Lockbox-Setup-0.1.0.exe`; SmartScreen may warn, since it isn't signed. If WinFsp 2.2 is already installed, no administrator question comes up.
 2. Right-click a small test folder (File Explorer, Show more options): Lock with Lockbox. Choose a password (Show password helps), save or copy the recovery key, click the two words it asks for, and read the result.
 3. Right-click the new `.lockbox` folder: Unlock with Lockbox should be there (and not on ordinary folders). Type the password; it opens on a drive letter. Right-click it again with it open: its files are shown.
-4. In the tray's menu, untick and tick Start when I sign in. Optional: sign out and back in (Start, his name, Sign out), and check the shield comes back.
-5. Say if the right-click items, the console window or the password window read badly at his screen's scaling.
+4. In the tray's menu, untick and tick Start when I sign in. Optional: sign out and back in (Start, your name, Sign out), and check the shield comes back.
+5. Say if the right-click items, the console window or the password window read badly at the screen's scaling.
 
-**Then milestone 9** (plan.md section 5): move his real files from File Lock Pro (already unlocked) into Lockbox, one folder at a time, keeping a backup until each one is verified (`lockbox verify`, then opening the files).
+**Then milestone 9** (plan.md section 5): move real files from the old folder locker (already unlocked) into Lockbox, one folder at a time, keeping a backup until each one is verified (`lockbox verify`, then opening the files).
 
 Noticed while testing milestone 8 (not fixed yet): two vaults opening at the same moment on "the highest free drive letter" can both pick the same letter, and the second hides the first (CI's tray tests met it and now take turns, as the mount tests already did). The tray's Unlock all opens vaults at the same time, so with two or more vaults it could happen there. A fix for later: the tray opens them one after another, or the mount picks its letter and claims it in one step.
 
-Open question from 2026-12-12, still his: a save that fails leaves a readable 0-byte file in its place rather than an error to the program. Milestones 7 and 8 didn't touch saving.
+Open question from 2026-12-12, still undecided: a save that fails leaves a readable 0-byte file in its place rather than an error to the program. Milestones 7 and 8 didn't touch saving.
