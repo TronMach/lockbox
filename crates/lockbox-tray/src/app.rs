@@ -1212,7 +1212,7 @@ impl App {
                 for found in probe.vaults_at(root) {
                     if list.find(&found).is_none() && list.add(&found)? {
                         if let Some(i) = list.find(&found) {
-                            list.entries[i].volume = list.entries[i].volume.or(serial);
+                            list.entries[i].volume = serial.or(list.entries[i].volume);
                         }
                         added.push((found, root.to_path_buf()));
                         changed = true;
@@ -2312,6 +2312,8 @@ mod tests {
         let taxes = d.vault("E", "Taxes");
         let mut list = VaultList::default();
         list.add(&taxes).unwrap();
+        // A list from before serial numbers were kept.
+        list.entries[0].volume = None;
         list.save_to(&d.config()).unwrap();
         let mut app = drive_app(&d);
         // The tray notes the drive's serial number while it's there.
