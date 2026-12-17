@@ -39,7 +39,7 @@ jobs:
         env:
           # Fail, rather than skip, the drive tests if WinFsp isn't there.
           LOCKBOX_REQUIRE_WINFSP: "1"
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   load:
     # Milestone 6's heavy-load gate: everything in docs/load-test.md that

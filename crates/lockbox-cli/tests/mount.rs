@@ -255,16 +255,20 @@ fn a_locked_file_opens_on_a_drive_letter_and_saves_back() {
 
     // It prints the file's path on the drive, and --at-folder can't put a
     // folder where the file was, so it opens on a drive letter too.
-    for extra in [&[][..], &["--at-folder"][..]] {
+    let rounds: [(&[&str], &[u8], &[u8]); 2] = [
+        (&[], b"first draft", b"second draft"),
+        (&["--at-folder"], b"second draft", b"third draft"),
+    ];
+    for (extra, before, after) in rounds {
         let (mut child, shown) = unlock(&env, &v, extra);
         let text = shown.to_str().unwrap().to_string();
         assert!(
             text.len() == 12 && text.ends_with(":\\notes.txt"),
             "opened at {text}"
         );
-        assert_eq!(fs::read(&shown).unwrap(), b"first draft");
+        assert_eq!(fs::read(&shown).unwrap(), before);
         assert!(!file.exists(), "nothing appears where the file was");
-        fs::write(&shown, b"second draft").unwrap();
+        fs::write(&shown, after).unwrap();
         // Locking the file's own path closes it.
         ok(&env.run(&["lock", file.to_str().unwrap()], ""));
         assert!(wait_for_exit(&mut child).success());
@@ -272,7 +276,7 @@ fn a_locked_file_opens_on_a_drive_letter_and_saves_back() {
     }
 
     ok(&env.run(&["unlock", "--extract", &v], &format!("{PASSWORD}\n")));
-    assert_eq!(fs::read(&file).unwrap(), b"second draft");
+    assert_eq!(fs::read(&file).unwrap(), b"third draft");
 }
 
 #[test]
