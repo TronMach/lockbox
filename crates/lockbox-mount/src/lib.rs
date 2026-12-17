@@ -108,12 +108,21 @@ pub fn mount_and_wait(fs: VaultFs, at: MountAt, on_mounted: impl FnOnce(&str)) -
                 "removed {removed} unsaved temporary file(s) left by an earlier crash"
             ));
         }
+        let header = fs.vault_root().join(lockbox_vault::vault::HEADER_FILE);
         let mount = Mount::new(fs, at)?;
         signal.catch_ctrl_c();
         on_mounted(mount.mount_point());
-        signal.wait();
+        let gone = wait_until_closed_or_gone(&signal, &header);
         drop(mount);
         drop(signal);
+        if gone {
+            anyhow::bail!(
+                "the vault isn't at {} any more (its drive was removed, or the vault was moved), \
+                 so Lockbox closed it. Files saved before then are in the vault; a file still \
+                 open in a program may not have been saved",
+                header.parent().unwrap_or(&header).display()
+            );
+        }
         Ok(())
     }
     #[cfg(not(windows))]
@@ -124,6 +133,30 @@ pub fn mount_and_wait(fs: VaultFs, at: MountAt, on_mounted: impl FnOnce(&str)) -
              normal folder instead, use `lockbox unlock --extract`"
         )
     }
+}
+
+/// How often an open vault checks that its folder is still there.
+#[cfg(windows)]
+const STILL_THERE_EVERY: Duration = Duration::from_secs(2);
+
+/// Waits for a close request, checking every few seconds that the vault's
+/// header is still on disk. Returns `true` if it went missing twice in a
+/// row: the USB drive holding the vault was pulled out, and the mount has
+/// nothing left to save into.
+#[cfg(windows)]
+fn wait_until_closed_or_gone(signal: &CloseSignal, header: &Path) -> bool {
+    let mut misses = 0;
+    while !signal.wait_for(STILL_THERE_EVERY) {
+        if header.is_file() {
+            misses = 0;
+        } else {
+            misses += 1;
+            if misses >= 2 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]

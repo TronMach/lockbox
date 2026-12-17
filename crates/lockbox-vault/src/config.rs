@@ -14,7 +14,10 @@
 //!
 //! `open` is `drive` (the highest free drive letter), `drive X` (that
 //! letter), or `folder` (where the folder was locked from). A missing
-//! `open` means `drive`. Only vault paths are kept, never the original
+//! `open` means `drive`. On Windows a block can also hold
+//! `volume=1a2b3c4d`, the serial number of the drive the vault is on, so
+//! the tray can find a vault on a USB drive that comes back under another
+//! letter (`crate::volume`). Only vault paths are kept, never the original
 //! folder paths, which the vault keeps encrypted; a vault's name on disk is
 //! `<folder>.lockbox`, so the list shows nothing the disk doesn't already.
 
@@ -115,6 +118,8 @@ pub struct VaultEntry {
     pub path: PathBuf,
     /// Where it opens.
     pub open_at: OpenAt,
+    /// The serial number of the drive it's on, if known.
+    pub volume: Option<u32>,
 }
 
 impl VaultEntry {
@@ -153,15 +158,18 @@ impl VaultList {
     /// Lockbox's list still loads; a block without a path is an error.
     pub fn parse(text: &str) -> Result<Self> {
         let mut entries = Vec::new();
-        let mut current: Option<(Option<PathBuf>, OpenAt)> = None;
-        let finish = |current: Option<(Option<PathBuf>, OpenAt)>,
-                      entries: &mut Vec<VaultEntry>|
-         -> Result<()> {
-            if let Some((path, open_at)) = current {
+        type Block = (Option<PathBuf>, OpenAt, Option<u32>);
+        let mut current: Option<Block> = None;
+        let finish = |current: Option<Block>, entries: &mut Vec<VaultEntry>| -> Result<()> {
+            if let Some((path, open_at, volume)) = current {
                 let Some(path) = path else {
                     bail!("a [vault] block in the vault list has no path=");
                 };
-                entries.push(VaultEntry { path, open_at });
+                entries.push(VaultEntry {
+                    path,
+                    open_at,
+                    volume,
+                });
             }
             Ok(())
         };
@@ -172,13 +180,13 @@ impl VaultList {
             }
             if line.eq_ignore_ascii_case("[vault]") {
                 finish(current.take(), &mut entries)?;
-                current = Some((None, OpenAt::default()));
+                current = Some((None, OpenAt::default(), None));
                 continue;
             }
             let Some((key, value)) = line.split_once('=') else {
                 bail!("line {} of the vault list has no '=': {line}", n + 1);
             };
-            let Some((path, open_at)) = current.as_mut() else {
+            let Some((path, open_at, volume)) = current.as_mut() else {
                 bail!(
                     "line {} of the vault list is outside a [vault] block",
                     n + 1
@@ -190,6 +198,10 @@ impl VaultList {
                     *open_at = OpenAt::parse(value)
                         .with_context(|| format!("line {} of the vault list", n + 1))?;
                 }
+                // An unreadable serial only means the vault isn't found
+                // under another drive letter; it's not worth refusing the
+                // whole list over.
+                "volume" => *volume = u32::from_str_radix(value.trim(), 16).ok(),
                 _ => {}
             }
         }
@@ -209,6 +221,9 @@ impl VaultList {
                 entry.path.display(),
                 entry.open_at.as_setting()
             ));
+            if let Some(serial) = entry.volume {
+                out.push_str(&format!("volume={serial:08x}\n"));
+            }
         }
         out
     }
@@ -252,15 +267,19 @@ impl VaultList {
         self.find(path).map(|i| &self.entries[i])
     }
 
-    /// Adds the vault at `path` (made absolute). Returns `false` if it was
-    /// already listed.
+    /// Adds the vault at `path` (made absolute), with the serial number of
+    /// its drive where Windows gives one. Returns `false` if it was already
+    /// listed.
     pub fn add(&mut self, path: &Path) -> Result<bool> {
         if self.find(path).is_some() {
             return Ok(false);
         }
+        let path = fsutil::absolute(path)?;
+        let volume = crate::volume::info(&path).map(|v| v.serial);
         self.entries.push(VaultEntry {
-            path: fsutil::absolute(path)?,
+            path,
             open_at: OpenAt::default(),
+            volume,
         });
         Ok(true)
     }
@@ -368,7 +387,10 @@ mod tests {
         assert!(!list.add(&a).unwrap(), "already listed");
         assert!(list.set_open_at(&b, OpenAt::Folder));
         assert!(list.set_open_at(&a, OpenAt::Drive(Some('V'))));
+        list.entries[1].volume = Some(0x00ab_12cd);
         list.save_to(dir.path()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join(VAULT_LIST_FILE)).unwrap();
+        assert!(text.contains("volume=00ab12cd"), "{text}");
 
         let back = VaultList::load_from(dir.path()).unwrap();
         assert_eq!(back, list);
@@ -400,6 +422,12 @@ mod tests {
         assert_eq!(list.entries.len(), 2);
         assert_eq!(list.entries[0].open_at, OpenAt::default());
         assert_eq!(list.entries[1].path, PathBuf::from("/x/Two.lockbox"));
+        let list = VaultList::parse(
+            "[vault]\npath=/x/A\nvolume=DEADbeef\n[vault]\npath=/x/B\nvolume=zz\n",
+        )
+        .unwrap();
+        assert_eq!(list.entries[0].volume, Some(0xdead_beef));
+        assert_eq!(list.entries[1].volume, None, "unreadable serial is ignored");
         assert!(
             VaultList::parse("[vault]\nopen=drive\n").is_err(),
             "no path"

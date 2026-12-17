@@ -226,6 +226,7 @@ fn create(source: &Path, root: &Path, recovery: &RecoveryChoice) -> Result<Outco
     } else {
         scan(source)?
     };
+    check_files_fit(source, source_is_file, &tree, root)?;
     let kdf = settings::kdf_for_new_password()?;
 
     if source_is_file {
@@ -264,6 +265,39 @@ fn create(source: &Path, root: &Path, recovery: &RecoveryChoice) -> Result<Outco
     vault::write_header(root, &vault.header, password.as_bytes())?;
     drop(password);
     lock_files(&mut vault, journal, source, source_is_file)
+}
+
+/// Refuses, before anything moves, a file too big for the drive the vault
+/// goes on: a USB drive formatted as FAT32 can't hold a file of 4 GiB or
+/// more, and a locked file is a little bigger than the file itself.
+fn check_files_fit(source: &Path, is_file: bool, tree: &Tree, root: &Path) -> Result<()> {
+    let Some(volume) = root.parent().and_then(lockbox_vault::volume::info) else {
+        return Ok(());
+    };
+    let Some(limit) = volume.max_file_size() else {
+        return Ok(());
+    };
+    for rel in &tree.files {
+        let path = if is_file {
+            source.to_path_buf()
+        } else {
+            fsutil::join_rel(source, rel)
+        };
+        let len = fs::metadata(&path)
+            .with_context(|| format!("can't read {}", path.display()))?
+            .len();
+        if lockbox_core::file::encrypted_len(len) > limit {
+            bail!(
+                "{} is too big for drive {}, which is formatted as {}: that can't hold a file \
+                 of 4 GB or more. Nothing was locked. Format the drive as exFAT or NTFS, or \
+                 move that file somewhere else first",
+                path.display(),
+                volume.root.display(),
+                volume.file_system
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A file's name, which has to be valid Unicode to go in a vault.

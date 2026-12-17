@@ -397,10 +397,12 @@ impl CloseSignal {
         unsafe { SetEvent(self.event) };
     }
 
-    /// Waits until the signal is set.
-    pub fn wait(&self) {
-        // SAFETY: as above.
-        unsafe { WaitForSingleObject(self.event, INFINITE) };
+    /// Waits until the signal is set or `timeout` passes; `true` if it
+    /// was set.
+    pub fn wait_for(&self, timeout: Duration) -> bool {
+        let ms = u32::try_from(timeout.as_millis()).unwrap_or(INFINITE - 1);
+        // SAFETY: as above. WAIT_OBJECT_0 is 0.
+        unsafe { WaitForSingleObject(self.event, ms) == 0 }
     }
 }
 

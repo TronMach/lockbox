@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use lockbox_vault::config::{OpenAt, VaultEntry, VaultList};
-use lockbox_vault::vault;
+use lockbox_vault::{fsutil, vault, volume};
 use zeroize::Zeroizing;
 
 use crate::opener::OpenError;
@@ -46,6 +46,8 @@ pub struct VaultView {
     /// Opened as part of "Unlock all", so a wrong password is a notice
     /// rather than another password window.
     in_batch: bool,
+    /// Being locked because Windows asked to remove its drive.
+    for_removal: bool,
 }
 
 /// What the Windows layer should do.
@@ -233,6 +235,21 @@ pub trait Probe {
     fn exists(&self, vault: &Path) -> bool;
     /// Whether the vault at `vault` is open in a running `lockbox`.
     fn is_mounted(&self, vault: &Path) -> bool;
+    /// The serial number of the drive `path` is on.
+    fn volume_serial(&self, path: &Path) -> Option<u32> {
+        let _ = path;
+        None
+    }
+    /// The vaults at the top of the drive whose root is `root`.
+    fn vaults_at(&self, root: &Path) -> Vec<PathBuf> {
+        let _ = root;
+        Vec::new()
+    }
+    /// The root of the drive `path` is on, worked out from the path alone
+    /// (its drive may not be connected).
+    fn drive_root(&self, path: &Path) -> Option<PathBuf> {
+        volume::root_of(path)
+    }
 }
 
 /// The real disk and the real mounts.
@@ -244,6 +261,25 @@ impl Probe for SystemProbe {
     }
     fn is_mounted(&self, vault: &Path) -> bool {
         lockbox_mount::is_mounted(vault)
+    }
+    fn volume_serial(&self, path: &Path) -> Option<u32> {
+        volume::info(path).map(|v| v.serial)
+    }
+    fn vaults_at(&self, root: &Path) -> Vec<PathBuf> {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            return Vec::new();
+        };
+        let mut found: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("lockbox"))
+                    && self.exists(p)
+            })
+            .collect();
+        found.sort();
+        found
     }
 }
 
@@ -291,6 +327,9 @@ pub struct App {
     install_when_downloaded: bool,
     /// Locking every vault in order to install the update.
     installing: bool,
+    /// Vaults that vanished while open (their drive was pulled out), for
+    /// [`App::take_lost`].
+    lost: Vec<String>,
 }
 
 impl App {
@@ -324,6 +363,7 @@ impl App {
             check_automatic: false,
             install_when_downloaded: false,
             installing: false,
+            lost: Vec::new(),
         };
         if let Err(e) = app.refresh(probe) {
             notices.push(notice("Lockbox's list of vaults", format!("{e:#}")));
@@ -355,12 +395,16 @@ impl App {
                 state: VaultState::Locked,
                 close_when_open: false,
                 in_batch: false,
+                for_removal: false,
             });
             view.entry = entry;
             view.state = match view.state {
                 s @ (VaultState::Opening | VaultState::Closing) => s,
                 old => {
                     if !probe.exists(&view.entry.path) {
+                        if matches!(old, VaultState::Open(_)) {
+                            self.lost.push(view.entry.display_name());
+                        }
                         VaultState::Missing
                     } else if probe.is_mounted(&view.entry.path) {
                         match old {
@@ -986,8 +1030,17 @@ impl App {
         if let Some(i) = self.index(vault) {
             let v = &mut self.vaults[i];
             match result {
-                Ok(()) => v.state = VaultState::Locked,
+                Ok(()) => {
+                    v.state = VaultState::Locked;
+                    if std::mem::take(&mut v.for_removal) {
+                        actions.push(notice(
+                            &format!("{} is locked", v.entry.display_name()),
+                            "You can remove the drive now.",
+                        ));
+                    }
+                }
                 Err(e) => {
+                    v.for_removal = false;
                     // Still open (the close timed out); show it as open.
                     v.state = VaultState::Open(None);
                     actions.push(notice(
@@ -1048,6 +1101,150 @@ impl App {
         }
         if trigger == Trigger::Exit {
             actions.extend(self.quit_if_done());
+        }
+        actions
+    }
+
+    /// Vaults being opened, open, or being locked: the ones whose drive
+    /// can't be removed yet.
+    pub fn busy_vaults(&self) -> Vec<PathBuf> {
+        self.vaults
+            .iter()
+            .filter(|v| {
+                matches!(
+                    v.state,
+                    VaultState::Opening | VaultState::Open(_) | VaultState::Closing
+                )
+            })
+            .map(|v| v.entry.path.clone())
+            .collect()
+    }
+
+    /// Windows asks to remove the drive that holds `vault` ("Safely remove"
+    /// or Eject): lock every vault on that drive, saying so when each is
+    /// done.
+    pub fn drive_removing(&mut self, vault: &Path, probe: &dyn Probe) -> Vec<Action> {
+        let Some(root) = probe.drive_root(vault) else {
+            return vec![];
+        };
+        let mut actions = Vec::new();
+        for i in 0..self.vaults.len() {
+            let on_drive = probe
+                .drive_root(&self.vaults[i].entry.path)
+                .is_some_and(|r| fsutil::same_path(&r, &root));
+            if on_drive && self.busy_vaults().contains(&self.vaults[i].entry.path) {
+                self.vaults[i].for_removal = true;
+                actions.extend(self.lock_one(i));
+            }
+        }
+        actions
+    }
+
+    /// A notice for each vault that vanished while it was open since the
+    /// last call: its drive was pulled out without being ejected. The
+    /// vault's own process closes it (`lockbox_mount::mount_and_wait`).
+    pub fn take_lost(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.lost)
+            .into_iter()
+            .map(|name| {
+                notice(
+                    &format!("{name}'s drive was removed"),
+                    format!(
+                        "Lockbox closed {name}. Files you saved are in the vault; a file still \
+                         open in a program may not have been saved. Next time, lock it or eject \
+                         the drive first."
+                    ),
+                )
+            })
+            .collect()
+    }
+
+    /// Drives were connected (`roots`, like `E:\\`), or the tray just
+    /// started and these are the removable drives already in.
+    ///
+    /// A listed vault that went missing because its USB drive came back
+    /// under another letter moves to the new letter. A vault at the top of
+    /// a new drive that isn't listed yet is added, with a notice, so a USB
+    /// drive with a vault on it opens on any PC with Lockbox.
+    pub fn drives_arrived(&mut self, roots: &[PathBuf], probe: &dyn Probe) -> Vec<Action> {
+        let _ = self.refresh(probe);
+        // Open vaults show up as drives too; they're not new drives.
+        let mounted: Vec<String> = self
+            .vaults
+            .iter()
+            .filter_map(|v| match &v.state {
+                VaultState::Open(Some(at)) => Some(at.to_ascii_uppercase()),
+                _ => None,
+            })
+            .collect();
+        let roots: Vec<&PathBuf> = roots
+            .iter()
+            .filter(|r| {
+                let r = r.to_string_lossy().to_ascii_uppercase();
+                !mounted.iter().any(|m| m.starts_with(&r))
+            })
+            .collect();
+        let mut added = Vec::new();
+        let result = self.edit_list(|list| {
+            let mut changed = false;
+            for root in &roots {
+                let serial = probe.volume_serial(root);
+                // Listed vaults whose drive came back as `root`.
+                for entry in list.entries.iter_mut() {
+                    if probe.exists(&entry.path) {
+                        continue;
+                    }
+                    let Some(rest) = probe
+                        .drive_root(&entry.path)
+                        .and_then(|old| entry.path.strip_prefix(&old).ok().map(Path::to_path_buf))
+                    else {
+                        continue;
+                    };
+                    let moved = root.join(rest);
+                    let same_drive = entry.volume.is_none() || entry.volume == serial;
+                    if same_drive && probe.exists(&moved) {
+                        entry.path = moved;
+                        entry.volume = serial;
+                        changed = true;
+                    }
+                }
+                // New vaults at the top of the drive.
+                for found in probe.vaults_at(root) {
+                    if list.find(&found).is_none() && list.add(&found)? {
+                        if let Some(i) = list.find(&found) {
+                            list.entries[i].volume = list.entries[i].volume.or(serial);
+                        }
+                        added.push((found, root.to_path_buf()));
+                        changed = true;
+                    }
+                }
+            }
+            // Older lists have no serial numbers; note them while the
+            // drives are here.
+            for entry in list.entries.iter_mut() {
+                if entry.volume.is_none() && probe.exists(&entry.path) {
+                    entry.volume = probe.volume_serial(&entry.path);
+                    changed |= entry.volume.is_some();
+                }
+            }
+            Ok(changed)
+        });
+        let mut actions = Vec::new();
+        if let Err(e) = result {
+            actions.push(notice("Couldn't change the list", format!("{e:#}")));
+        }
+        if let Err(e) = self.refresh(probe) {
+            actions.push(notice("Lockbox's list of vaults", format!("{e:#}")));
+        }
+        for (vault, root) in added {
+            let drive = root.to_string_lossy().trim_end_matches('\\').to_string();
+            actions.push(notice(
+                &format!(
+                    "Found {} on drive {drive}",
+                    lockbox_vault::config::display_name(&vault)
+                ),
+                "It's on Lockbox's list now. Unlock it from the Lockbox icon.",
+            ));
         }
         actions
     }
@@ -2027,5 +2224,212 @@ mod tests {
         assert!(!l.iter().any(|l| l.contains("update")), "{l:?}");
         assert!(app.check_for_updates(false).is_empty());
         assert!(app.command(Command::CheckForUpdates).is_empty());
+    }
+
+    /// Drives as folders under a temporary folder: `connect` makes one
+    /// appear with a serial number, `disconnect` hides it (its files go
+    /// with it).
+    struct Drives {
+        dir: tempfile::TempDir,
+        connected: RefCell<Vec<(PathBuf, u32)>>,
+        mounted: RefCell<HashSet<PathBuf>>,
+    }
+
+    impl Drives {
+        fn new() -> Self {
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                connected: RefCell::new(Vec::new()),
+                mounted: RefCell::new(HashSet::new()),
+            }
+        }
+        fn root(&self, letter: &str) -> PathBuf {
+            self.dir.path().join(letter)
+        }
+        /// Settings folder for the app.
+        fn config(&self) -> PathBuf {
+            self.dir.path().join("settings")
+        }
+        fn vault(&self, letter: &str, name: &str) -> PathBuf {
+            let v = self.root(letter).join(format!("{name}.lockbox"));
+            fs::create_dir_all(&v).unwrap();
+            fs::write(v.join(vault::HEADER_FILE), b"header").unwrap();
+            v
+        }
+        fn connect(&self, letter: &str, serial: u32) -> PathBuf {
+            let root = self.root(letter);
+            let away = self.dir.path().join(format!("away-{serial}"));
+            if away.exists() {
+                fs::rename(&away, &root).unwrap();
+            }
+            fs::create_dir_all(&root).unwrap();
+            self.connected.borrow_mut().push((root.clone(), serial));
+            root
+        }
+        fn disconnect(&self, letter: &str) {
+            let root = self.root(letter);
+            let mut c = self.connected.borrow_mut();
+            let i = c.iter().position(|(r, _)| *r == root).unwrap();
+            let (_, serial) = c.remove(i);
+            fs::rename(&root, self.dir.path().join(format!("away-{serial}"))).unwrap();
+        }
+    }
+
+    impl Probe for Drives {
+        fn exists(&self, vault: &Path) -> bool {
+            vault.join(vault::HEADER_FILE).is_file()
+        }
+        fn is_mounted(&self, vault: &Path) -> bool {
+            self.mounted.borrow().contains(vault)
+        }
+        fn volume_serial(&self, path: &Path) -> Option<u32> {
+            self.connected
+                .borrow()
+                .iter()
+                .find(|(r, _)| path.starts_with(r))
+                .map(|(_, s)| *s)
+        }
+        fn vaults_at(&self, root: &Path) -> Vec<PathBuf> {
+            SystemProbe.vaults_at(root)
+        }
+        fn drive_root(&self, path: &Path) -> Option<PathBuf> {
+            let rest = path.strip_prefix(self.dir.path()).ok()?;
+            let letter = rest.components().next()?;
+            Some(self.dir.path().join(letter))
+        }
+    }
+
+    fn drive_app(d: &Drives) -> App {
+        let (app, notices) = App::load(&d.config(), d);
+        assert!(notices.is_empty(), "{notices:?}");
+        app
+    }
+
+    #[test]
+    fn a_usb_vault_is_found_under_another_drive_letter() {
+        let d = Drives::new();
+        d.connect("E", 7);
+        let taxes = d.vault("E", "Taxes");
+        let mut list = VaultList::default();
+        list.add(&taxes).unwrap();
+        list.save_to(&d.config()).unwrap();
+        let mut app = drive_app(&d);
+        // The tray notes the drive's serial number while it's there.
+        assert!(app.drives_arrived(&[], &d).is_empty());
+        let list = VaultList::load_from(&d.config()).unwrap();
+        assert_eq!(list.entries[0].volume, Some(7));
+
+        d.disconnect("E");
+        app.refresh(&d).unwrap();
+        assert_eq!(app.vaults()[0].state, VaultState::Missing);
+
+        // Another drive laid out the same way is a different vault.
+        let g = d.connect("G", 9);
+        d.vault("G", "Taxes");
+        let n = notices(&app.drives_arrived(std::slice::from_ref(&g), &d));
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].starts_with("Found Taxes on drive"), "{n:?}");
+        assert_eq!(app.vaults()[0].state, VaultState::Missing);
+        assert_eq!(app.vaults().len(), 2);
+
+        // The same drive back as F: moves the listed vault, quietly.
+        let f = d.connect("F", 7);
+        assert!(app.drives_arrived(std::slice::from_ref(&f), &d).is_empty());
+        assert_eq!(app.vaults()[0].entry.path, f.join("Taxes.lockbox"));
+        assert_eq!(app.vaults()[0].state, VaultState::Locked);
+        let list = VaultList::load_from(&d.config()).unwrap();
+        assert_eq!(list.entries[0].path, f.join("Taxes.lockbox"));
+        assert_eq!(list.entries[0].volume, Some(7));
+        assert_eq!(list.entries[1].volume, Some(9));
+    }
+
+    #[test]
+    fn vaults_on_a_new_drive_are_added_once() {
+        let d = Drives::new();
+        let h = d.connect("H", 3);
+        let photos = d.vault("H", "Photos");
+        fs::create_dir_all(h.join("Plain folder")).unwrap();
+        fs::create_dir_all(h.join("Empty.lockbox")).unwrap();
+        let mut app = drive_app(&d);
+        let n = notices(&app.drives_arrived(std::slice::from_ref(&h), &d));
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert!(n[0].starts_with("Found Photos on drive"), "{n:?}");
+        assert_eq!(app.vaults().len(), 1);
+        assert_eq!(app.vaults()[0].entry.path, photos);
+        assert_eq!(app.vaults()[0].entry.volume, Some(3));
+        assert!(app.drives_arrived(std::slice::from_ref(&h), &d).is_empty());
+        assert_eq!(app.vaults().len(), 1);
+
+        // An open vault's own drive letter isn't a new drive to look on.
+        let v = d.connect("V", 4);
+        d.vault("V", "Inside");
+        app.password_entered(std::slice::from_ref(&photos), pw("pw"));
+        open_ok(&mut app, &photos, &v.to_string_lossy());
+        d.mounted.borrow_mut().insert(photos.clone());
+        assert!(app.drives_arrived(std::slice::from_ref(&v), &d).is_empty());
+        assert_eq!(app.vaults().len(), 1);
+    }
+
+    #[test]
+    fn removing_a_drive_locks_the_vaults_on_it() {
+        let d = Drives::new();
+        d.connect("E", 1);
+        d.connect("F", 2);
+        let a = d.vault("E", "Taxes");
+        let b = d.vault("E", "Photos");
+        let c = d.vault("F", "Work");
+        let mut list = VaultList::default();
+        for v in [&a, &b, &c] {
+            list.add(v).unwrap();
+        }
+        list.save_to(&d.config()).unwrap();
+        let mut app = drive_app(&d);
+        let all = vec![a.clone(), b.clone(), c.clone()];
+        app.password_entered(&all, pw("pw"));
+        open_ok(&mut app, &a, "X:\\");
+        open_ok(&mut app, &b, "Y:\\");
+        open_ok(&mut app, &c, "Z:\\");
+        assert_eq!(app.busy_vaults(), all);
+
+        let actions = app.drive_removing(&a, &d);
+        assert_eq!(closes(&actions), vec![a.clone(), b.clone()]);
+        assert_eq!(app.busy_vaults(), all, "still locking");
+        let n = notices(&app.close_finished(&a, Ok(())));
+        assert_eq!(n, vec!["Taxes is locked".to_string()]);
+        assert_eq!(app.busy_vaults(), vec![b.clone(), c.clone()]);
+        // A close that fails says so, not that the drive can go.
+        let n = notices(&app.close_finished(&b, Err("timed out".into())));
+        assert_eq!(n, vec!["Photos didn't lock".to_string()]);
+        // A later lock of the same vault is an ordinary one.
+        let actions = app.lock_all(Trigger::Menu);
+        assert_eq!(closes(&actions), vec![b.clone(), c.clone()]);
+        assert!(notices(&app.close_finished(&b, Ok(()))).is_empty());
+        // Nothing busy on a drive: nothing to do.
+        assert!(app.drive_removing(&a, &d).is_empty());
+    }
+
+    #[test]
+    fn a_vault_pulled_out_while_open_says_so_once() {
+        let d = Drives::new();
+        d.connect("E", 1);
+        let a = d.vault("E", "Taxes");
+        let mut list = VaultList::default();
+        list.add(&a).unwrap();
+        list.save_to(&d.config()).unwrap();
+        let mut app = drive_app(&d);
+        app.password_entered(std::slice::from_ref(&a), pw("pw"));
+        open_ok(&mut app, &a, "X:\\");
+        d.mounted.borrow_mut().insert(a.clone());
+        app.refresh(&d).unwrap();
+        assert!(app.take_lost().is_empty());
+
+        d.disconnect("E");
+        app.refresh(&d).unwrap();
+        assert_eq!(app.vaults()[0].state, VaultState::Missing);
+        let n = notices(&app.take_lost());
+        assert_eq!(n, vec!["Taxes's drive was removed".to_string()]);
+        app.refresh(&d).unwrap();
+        assert!(app.take_lost().is_empty());
+        assert!(app.busy_vaults().is_empty());
     }
 }

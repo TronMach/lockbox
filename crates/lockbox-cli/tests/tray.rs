@@ -688,3 +688,105 @@ fn unlocking_a_locked_file_opens_the_file() {
     thread.join().unwrap().unwrap();
     assert!(!lockbox_mount::is_mounted(&vault));
 }
+
+/// A drive letter for a folder (`subst`), removed when dropped: stands in
+/// for a USB drive.
+struct Subst(char);
+
+impl Subst {
+    fn new(letter: char, target: &Path) -> Self {
+        let status = std::process::Command::new("subst")
+            .arg(format!("{letter}:"))
+            .arg(target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "subst {letter}: failed");
+        Self(letter)
+    }
+}
+
+impl Drop for Subst {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("subst")
+            .arg(format!("{}:", self.0))
+            .arg("/D")
+            .status();
+    }
+}
+
+fn mask(letter: char) -> u32 {
+    1 << (letter as u8 - b'A')
+}
+
+#[test]
+fn a_drive_with_a_vault_on_it_shows_in_the_tray_under_any_letter() {
+    if !winfsp_available() {
+        return;
+    }
+    let _mounts = one_mount_at_a_time();
+    let env = Env::new();
+    let usb = env.path("usb");
+    let folder = usb.join("Taxes");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join("a.txt"), b"on the stick").unwrap();
+    ok(&env.lock(&folder, "key.txt"));
+    // Low letters: open vaults take the highest free ones.
+    let letters: Vec<char> = ('M'..='T')
+        .filter(|c| !Path::new(&format!("{c}:\\")).exists())
+        .take(2)
+        .collect();
+    let (first, second) = (letters[0], letters[1]);
+    let drive = Subst::new(first, &usb);
+
+    // Another PC: its own, empty list.
+    let config = env.path("other-pc");
+    let answers = Answers::default();
+    answers
+        .passwords
+        .lock()
+        .unwrap()
+        .push_back(PASSWORD.to_string());
+    let (tray, thread) = start_tray(&config, &answers, None);
+    assert!(tray.snapshot().vaults.is_empty());
+
+    tray.drives_arrived(mask(first));
+    let on_first = PathBuf::from(format!("{first}:\\Taxes.lockbox"));
+    let s = tray
+        .wait_for(WAIT, |s| s.vaults.len() == 1)
+        .unwrap_or_else(|| panic!("the vault wasn't added: {:?}", tray.snapshot()));
+    assert!(
+        lockbox_vault::fsutil::same_path(&s.vaults[0].0, &on_first),
+        "{:?}",
+        s.vaults
+    );
+    let found = format!("Found Taxes on drive {first}:");
+    assert!(
+        s.notices.iter().any(|(t, _)| *t == found),
+        "{:?}",
+        s.notices
+    );
+
+    tray.choose(Command::Unlock(0));
+    let at = wait_open(&tray);
+    assert_eq!(
+        fs::read(Path::new(&at).join("a.txt")).unwrap(),
+        b"on the stick"
+    );
+    tray.choose(Command::LockAll);
+    wait_locked(&tray, &on_first);
+
+    // The same drive back under another letter: the same entry follows it.
+    drop(drive);
+    let _drive = Subst::new(second, &usb);
+    tray.drives_arrived(mask(second));
+    let on_second = PathBuf::from(format!("{second}:\\Taxes.lockbox"));
+    tray.wait_for(WAIT, |s| {
+        s.vaults.len() == 1
+            && lockbox_vault::fsutil::same_path(&s.vaults[0].0, &on_second)
+            && s.vaults[0].1 == VaultState::Locked
+    })
+    .unwrap_or_else(|| panic!("the vault didn't move: {:?}", tray.snapshot()));
+
+    tray.choose(Command::Exit);
+    thread.join().unwrap().unwrap();
+}
