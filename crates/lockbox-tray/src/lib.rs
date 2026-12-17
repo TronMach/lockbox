@@ -11,6 +11,7 @@ pub mod app;
 pub mod hotkey;
 pub mod opener;
 pub mod settings;
+pub mod update;
 
 #[cfg(windows)]
 pub mod win;

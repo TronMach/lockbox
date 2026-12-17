@@ -11,6 +11,8 @@
 /// The password window (shared with `lockbox --windows`).
 pub use lockbox_ui::ask as dialog;
 
+pub mod net;
+
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -48,6 +50,7 @@ use zeroize::Zeroizing;
 
 use crate::app::{Action, App, Command, MenuItem, SystemProbe, VaultState};
 use crate::opener::{self, OpenError, Opener};
+use crate::update::{self, Release, UpdateState};
 
 /// The tray icon's messages.
 const WM_TRAY: u32 = WM_APP + 1;
@@ -135,6 +138,8 @@ pub struct Snapshot {
     /// Whether the menu shows "Start when I sign in" ticked (`None`: not
     /// shown).
     pub start_at_sign_in: Option<bool>,
+    /// Where updating stands.
+    pub update: UpdateState,
 }
 
 struct Shared {
@@ -229,6 +234,10 @@ enum Done {
     Closed(PathBuf, Result<(), String>),
     /// A `lockbox` process ended; check the vaults again.
     Exited,
+    /// The newest release's `latest.txt`.
+    Checked(Result<Release, String>),
+    /// The setup downloaded and checked.
+    Downloaded(Result<(), String>),
 }
 
 struct State {
@@ -248,6 +257,9 @@ struct State {
     /// Closes started and not yet reported.
     closing: usize,
     startup: Option<Startup>,
+    updates: Option<Updates>,
+    /// When the timer next checks for updates.
+    next_check: Instant,
 }
 
 thread_local! {
@@ -274,6 +286,95 @@ impl Startup {
     }
 }
 
+/// Where updates come from and go.
+pub struct Updates {
+    /// The releases page: [`update::RELEASES`], or a test server.
+    pub releases: String,
+    /// Where setups are downloaded to (`%LOCALAPPDATA%\\Lockbox\\updates`).
+    pub dir: PathBuf,
+    /// How long after starting the first automatic check waits.
+    pub first_check: Duration,
+}
+
+impl Updates {
+    /// The real releases, downloaded beside Lockbox's local data.
+    /// `LOCKBOX_UPDATE_URL` points the tray at another copy of the
+    /// releases (the installer test's local server) and checks 5 seconds
+    /// after starting.
+    pub fn from_env(config_dir: &Path) -> Self {
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(|d| PathBuf::from(d).join("Lockbox"))
+            .unwrap_or_else(|| config_dir.to_path_buf());
+        let test = std::env::var("LOCKBOX_UPDATE_URL")
+            .ok()
+            .filter(|u| !u.is_empty());
+        Self {
+            first_check: if test.is_some() {
+                Duration::from_secs(5)
+            } else {
+                update::FIRST_CHECK_AFTER
+            },
+            releases: test.unwrap_or_else(|| update::RELEASES.to_string()),
+            dir: local.join("updates"),
+        }
+    }
+}
+
+/// Reads and checks the newest release's `latest.txt`.
+fn check_latest(releases: &str) -> Result<Release, String> {
+    let body = net::get(&update::latest_url(releases), update::MAX_LATEST_BYTES)
+        .map_err(|e| format!("{e:#}"))?;
+    let text = String::from_utf8(body).map_err(|_| "the answer isn't text".to_string())?;
+    Release::parse(&text).map_err(|e| format!("{e:#}"))
+}
+
+/// Downloads `release`'s setup into `dir` (removing older ones) and checks
+/// its SHA-256 before giving it its name.
+fn download(releases: &str, dir: &Path, release: &Release) -> Result<(), String> {
+    let fail = |what: &str, e: &dyn std::fmt::Display| format!("{what}: {e}");
+    std::fs::create_dir_all(dir).map_err(|e| fail("can't make the updates folder", &e))?;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("Lockbox-Setup-") {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let body = net::get(&release.setup_url(releases), update::MAX_SETUP_BYTES)
+        .map_err(|e| format!("{e:#}"))?;
+    if update::sha256(&body) != release.sha256 {
+        return Err("the download doesn't match its SHA-256, so it wasn't kept".to_string());
+    }
+    let part = dir.join(format!("{}.part", release.setup));
+    std::fs::write(&part, &body).map_err(|e| fail("can't save the download", &e))?;
+    std::fs::rename(&part, dir.join(&release.setup))
+        .map_err(|e| fail("can't save the download", &e))
+}
+
+/// Starts the downloaded setup: unattended, waiting for this tray to end,
+/// keeping the right-click menu and "Start when I sign in" as they are,
+/// and starting the new tray when it's done (or this one again if it
+/// fails).
+fn start_setup(dir: &Path, release: &Release) -> Result<(), String> {
+    let setup = dir.join(&release.setup);
+    let bytes = std::fs::read(&setup).map_err(|e| format!("can't read the setup: {e}"))?;
+    if update::sha256(&bytes) != release.sha256 {
+        return Err("the downloaded setup changed since it was checked".to_string());
+    }
+    let tray = std::env::current_exe().map_err(|e| format!("{e}"))?;
+    std::process::Command::new(&setup)
+        .arg("/VERYSILENT")
+        .arg("/SUPPRESSMSGBOXES")
+        .arg("/NORESTART")
+        .arg("/FROMTRAY=1")
+        .arg(format!("/TRAY={}", tray.display()))
+        .arg(format!("/LOG={}", dir.join("setup.log").display()))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("can't start the setup: {e}"))
+}
+
 /// What [`run`] needs.
 pub struct Options {
     /// Lockbox's settings folder (vault list, `tray.txt`, logs).
@@ -284,6 +385,9 @@ pub struct Options {
     pub prompter: Box<dyn Prompter>,
     /// "Start when I sign in" (`None` leaves it off the menu).
     pub startup: Option<Startup>,
+    /// Checking for and installing updates (`None` leaves them off the
+    /// menu).
+    pub updates: Option<Updates>,
 }
 
 /// Runs the tray on this thread until it exits. `ready` gets a [`Handle`]
@@ -294,6 +398,7 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
         opener,
         prompter,
         startup,
+        updates,
     } = options;
     let class = wide(CLASS);
     // SAFETY: plain Win32 calls; every pointer passed points at a live
@@ -336,6 +441,11 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
     let probe = SystemProbe;
     let (mut app, notices) = App::load(&config_dir, &probe);
     app.start_at_sign_in = startup.as_ref().map(Startup::is_on);
+    app.updates = updates.is_some();
+    let next_check = Instant::now()
+        + updates
+            .as_ref()
+            .map_or(update::CHECK_EVERY, |u| u.first_check);
     let (tx, rx) = channel();
     let shared = Arc::new(Shared {
         snapshot: Mutex::new(Snapshot::default()),
@@ -358,6 +468,8 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
             asks: VecDeque::new(),
             closing: 0,
             startup,
+            updates,
+            next_check,
         })
     });
     PROMPTER.with(|p| *p.borrow_mut() = Some(prompter));
@@ -469,6 +581,7 @@ pub fn start() -> i32 {
             return 1;
         }
     };
+    let config_dir_for_updates = config_dir.clone();
     let startup = std::env::current_exe().ok().map(|tray| Startup {
         registry: Registry::from_env(),
         tray,
@@ -478,6 +591,7 @@ pub fn start() -> i32 {
         opener,
         prompter: Box::new(Dialogs),
         startup,
+        updates: Some(Updates::from_env(&config_dir_for_updates)),
     };
     let ready = move |tray: Handle| {
         if let Start::Unlock(path) = what {
@@ -651,6 +765,14 @@ unsafe extern "system" fn window_proc(
                     });
                 }
                 actions.extend(s.app.idle_tick(idle));
+                if s.updates.is_some() && Instant::now() >= s.next_check {
+                    s.next_check = Instant::now() + update::CHECK_EVERY;
+                    if s.app.settings.update_automatically {
+                        actions.extend(s.app.check_for_updates(true));
+                    }
+                }
+                let asking = ASKING.with(Cell::get) || !s.asks.is_empty();
+                actions.extend(s.app.update_tick(asking));
                 actions
             })
             .unwrap_or_default();
@@ -785,6 +907,53 @@ fn carry_out(hwnd: HWND, actions: Vec<Action>) {
                 .unwrap_or_default();
                 queue.extend(actions);
             }
+            Action::CheckForUpdate => {
+                let Some((releases, tx)) = with_state(|s| {
+                    s.updates
+                        .as_ref()
+                        .map(|u| (u.releases.clone(), s.tx.clone()))
+                })
+                .flatten() else {
+                    continue;
+                };
+                let target = hwnd as isize;
+                std::thread::spawn(move || {
+                    let _ = tx.send(Done::Checked(check_latest(&releases)));
+                    post_result(target);
+                });
+            }
+            Action::DownloadUpdate(release) => {
+                let Some((releases, dir, tx)) = with_state(|s| {
+                    s.updates
+                        .as_ref()
+                        .map(|u| (u.releases.clone(), u.dir.clone(), s.tx.clone()))
+                })
+                .flatten() else {
+                    continue;
+                };
+                let target = hwnd as isize;
+                std::thread::spawn(move || {
+                    let _ = tx.send(Done::Downloaded(download(&releases, &dir, &release)));
+                    post_result(target);
+                });
+            }
+            Action::InstallUpdate(release) => {
+                let Some(dir) = with_state(|s| s.updates.as_ref().map(|u| u.dir.clone())).flatten()
+                else {
+                    continue;
+                };
+                match start_setup(&dir, &release) {
+                    // The setup waits for this process to end.
+                    // SAFETY: our live window.
+                    Ok(()) => unsafe {
+                        DestroyWindow(hwnd);
+                    },
+                    Err(e) => {
+                        let actions = with_state(|s| s.app.install_failed(e)).unwrap_or_default();
+                        queue.extend(actions);
+                    }
+                }
+            }
             Action::Quit => {
                 // SAFETY: our live window.
                 unsafe { DestroyWindow(hwnd) };
@@ -859,6 +1028,8 @@ fn drain_results(hwnd: HWND) {
                 let _ = s.app.refresh(&s.probe);
                 Vec::new()
             }
+            Done::Checked(result) => s.app.update_checked(result),
+            Done::Downloaded(result) => s.app.update_downloaded(result),
         })
         .unwrap_or_default();
         carry_out(hwnd, actions);
@@ -882,6 +1053,8 @@ fn wait_for_closes(hwnd: HWND, limit: Duration) {
                 s.app.close_finished(&vault, result)
             }
             Done::Exited => Vec::new(),
+            Done::Checked(result) => s.app.update_checked(result),
+            Done::Downloaded(result) => s.app.update_downloaded(result),
         })
         .unwrap_or_default();
         carry_out(hwnd, actions);
@@ -1064,6 +1237,7 @@ fn publish() {
             hotkey_problem: s.app.hotkey_problem.clone(),
             tooltip: s.app.tooltip(),
             start_at_sign_in: s.app.start_at_sign_in,
+            update: s.app.update.clone(),
         };
         let old = s.shared.snapshot.lock().unwrap().tooltip.clone();
         let tip_hwnd = (old != snapshot.tooltip && s.icon).then_some(s.hwnd);

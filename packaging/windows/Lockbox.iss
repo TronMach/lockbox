@@ -11,6 +11,9 @@
 ; Uninstalling removes the programs, the menu and the Run value. WinFsp, the vaults, the vault list and the
 ; settings in %APPDATA%\Lockbox stay.
 ; Unattended: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART, with /TASKS="menu,startup" (or fewer) to choose.
+; The tray's "Update now" runs a downloaded setup with /FROMTRAY=1 /TRAY=<its lockbox-tray.exe>: Setup waits for
+; that tray to exit, leaves the right-click menu and "Start when I sign in" as they are, and starts the new tray
+; when it's done, or the old one again if it stops early.
 
 #ifndef AppVersion
   #define AppVersion "0.1.0"
@@ -64,6 +67,7 @@ Name: "{autoprograms}\Lockbox"; Filename: "{app}\lockbox-tray.exe"; WorkingDir: 
 
 [Run]
 Filename: "{app}\lockbox-tray.exe"; Description: "Start Lockbox now"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\lockbox-tray.exe"; Flags: nowait; Check: FromTray
 
 [UninstallDelete]
 Type: filesandordirs; Name: "{app}"
@@ -80,6 +84,41 @@ const
 
 var
   WinFspRestart: Boolean;
+  Finished: Boolean;
+
+{ Started by the tray's "Update now". }
+function FromTray(): Boolean;
+begin
+  Result := ExpandConstant('{param:FROMTRAY|0}') = '1';
+end;
+
+{ The tray hands over: give it time to lock up and exit. }
+function InitializeSetup(): Boolean;
+var
+  Waited: Integer;
+begin
+  Result := True;
+  if FromTray() then begin
+    Waited := 0;
+    while CheckForMutexes(TrayMutex) and (Waited < 600) do begin
+      Sleep(100);
+      Waited := Waited + 1;
+    end;
+  end;
+end;
+
+{ If an update from the tray stopped before finishing, start the tray that was running. }
+procedure DeinitializeSetup();
+var
+  Tray: String;
+  Code: Integer;
+begin
+  if FromTray() and not Finished then begin
+    Tray := ExpandConstant('{param:TRAY|}');
+    if (Tray <> '') and FileExists(Tray) and not CheckForMutexes(TrayMutex) then
+      Exec(Tray, '', '', SW_SHOWNORMAL, ewNoWait, Code);
+  end;
+end;
 
 function WinFspDir(): String;
 begin
@@ -194,10 +233,15 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then begin
-    SetMenu();
-    SetStartup();
+    { An update from the tray keeps the choices the person has made since installing. }
+    if not FromTray() then begin
+      SetMenu();
+      SetStartup();
+    end;
     InstallWinFsp();
   end;
+  if CurStep = ssDone then
+    Finished := True;
 end;
 
 function NeedRestart(): Boolean;

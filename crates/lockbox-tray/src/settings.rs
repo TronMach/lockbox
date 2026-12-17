@@ -1,11 +1,13 @@
 //! The tray app's settings (`tray.txt` in Lockbox's settings folder): when
-//! open vaults lock by themselves, and the "lock everything" shortcut.
+//! open vaults lock by themselves, the "lock everything" shortcut, and
+//! whether Lockbox updates itself.
 //!
 //! ```text
 //! idle_minutes=30
 //! lock_on_screen_lock=yes
 //! lock_on_sleep=yes
 //! hotkey=Ctrl+Alt+L
+//! update_automatically=yes
 //! ```
 //!
 //! `idle_minutes=0` turns the idle lock off; `hotkey=off` turns the
@@ -40,6 +42,9 @@ pub struct TraySettings {
     pub lock_on_sleep: bool,
     /// The "lock everything" shortcut, if any.
     pub hotkey: Option<Hotkey>,
+    /// Check for a newer Lockbox once a day, download it, and install it
+    /// when no vault is open.
+    pub update_automatically: bool,
 }
 
 impl Default for TraySettings {
@@ -49,6 +54,7 @@ impl Default for TraySettings {
             lock_on_screen_lock: true,
             lock_on_sleep: true,
             hotkey: Some(Hotkey::DEFAULT),
+            update_automatically: true,
         }
     }
 }
@@ -81,6 +87,9 @@ impl TraySettings {
                     .map(|b| s.lock_on_screen_lock = b)
                     .is_some(),
                 "lock_on_sleep" => parse_bool(value).map(|b| s.lock_on_sleep = b).is_some(),
+                "update_automatically" => parse_bool(value)
+                    .map(|b| s.update_automatically = b)
+                    .is_some(),
                 "hotkey" => {
                     if matches!(value.to_ascii_lowercase().as_str(), "off" | "none" | "") {
                         s.hotkey = None;
@@ -113,12 +122,15 @@ impl TraySettings {
             "# Lockbox tray app settings.\n\
              # idle_minutes: lock open vaults after this many minutes without input (0 = never).\n\
              # hotkey: the shortcut that locks every open vault, e.g. Ctrl+Alt+L, or off.\n\
-             idle_minutes={}\nlock_on_screen_lock={}\nlock_on_sleep={}\nhotkey={}\n",
+             # update_automatically: download new versions and install them when no vault is open.\n\
+             idle_minutes={}\nlock_on_screen_lock={}\nlock_on_sleep={}\nhotkey={}\n\
+             update_automatically={}\n",
             self.idle_minutes,
             yes_no(self.lock_on_screen_lock),
             yes_no(self.lock_on_sleep),
             self.hotkey
-                .map_or_else(|| "off".to_string(), |k| k.to_string())
+                .map_or_else(|| "off".to_string(), |k| k.to_string()),
+            yes_no(self.update_automatically)
         )
     }
 
@@ -171,6 +183,7 @@ mod tests {
             lock_on_screen_lock: false,
             lock_on_sleep: true,
             hotkey: None,
+            update_automatically: false,
         };
         assert_eq!(custom.idle_limit(), None);
         assert_eq!(TraySettings::parse(&custom.format()), (custom, vec![]));
@@ -179,13 +192,14 @@ mod tests {
     #[test]
     fn bad_lines_keep_their_defaults_and_are_reported() {
         let (s, problems) = TraySettings::parse(
-            "idle_minutes=soon\nlock_on_sleep=maybe\nhotkey=L\nlock_on_screen_lock=no\nfuture=1\nnonsense\n",
+            "idle_minutes=soon\nlock_on_sleep=maybe\nhotkey=L\nlock_on_screen_lock=no\nfuture=1\nnonsense\nupdate_automatically=sometimes\n",
         );
         assert_eq!(s.idle_minutes, 30);
         assert!(s.lock_on_sleep);
         assert_eq!(s.hotkey, Some(Hotkey::DEFAULT));
         assert!(!s.lock_on_screen_lock);
-        assert_eq!(problems.len(), 4, "{problems:?}");
+        assert!(s.update_automatically);
+        assert_eq!(problems.len(), 5, "{problems:?}");
     }
 
     #[test]

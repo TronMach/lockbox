@@ -304,13 +304,30 @@ The console still opens beside them (lockbox.exe is a console program) and close
 
 Tests: `choices.rs` unit tests (the right word is offered exactly once among four different words, in a varying place; repeated words are never wrong answers); on Windows, `lockbox-ui/tests/windows.rs` (each window shown and filled in: Show password, both password boxes, the key's 24 numbered words, Show the key again, cancelling, the notice) and `lockbox-cli/tests/lock_windows.rs` (the real `lockbox lock --windows` driven from the test process: empty and different passwords refused, the words read off the window, a wrong word refused, the vault then opened with the password and with the recovery key, and its files back the same; cancelling at the password or the key changes nothing; an error shows in a window).
 
+### Version and updates (2026-12-17)
+
+The tray shows which Lockbox it is and keeps itself up to date.
+
+- **The version** is in the menu ("Lockbox version 0.2.0", with "up to date" or "0.2.1 is out" after a check) and in the shield's tooltip ("Lockbox 0.2.0: all vaults locked").
+- **Check for updates** reads `latest.txt` from the newest GitHub release (`releases/latest/download/latest.txt`): the version, the setup's name and its SHA-256. It says whether Lockbox is up to date, a newer one is out, or the check failed.
+- **Update now to X** downloads the setup to `%LOCALAPPDATA%\Lockbox\updates`, checks its SHA-256 (a mismatch is thrown away), locks every vault (one that won't lock stops the update and says so), then runs the setup unattended and exits. The setup waits for the tray to end, installs, and starts the new tray. If the setup stops early (a vault opened from the command line is still open, say), it starts the old tray again. The setup's log is `updates\setup.log`.
+- **Update automatically** (on by default; `update_automatically` in `tray.txt`): a minute after the tray starts and then once a day it checks; a newer version downloads quietly and installs as soon as no vault is open and no window is waiting for an answer. Off, a check that finds one only offers Update now.
+- An update from the tray leaves the right-click menu and Start when I sign in as you last set them (Setup's `/FROMTRAY=1`), rather than re-applying the choices from the first install.
+- Downloads use WinHTTP (Windows' own HTTP client, its certificates and proxy settings), so no TLS library was added. Only https is followed, except a test server on 127.0.0.1.
+
+**Publishing a release:** the **Release** workflow (Actions, Release, Run workflow) builds the setup, runs the installer test, writes `latest.txt` and publishes release `v<version>` with both files. Raise `version` in `Cargo.toml` first; the workflow refuses a version that already has a release. Trays can only read releases once the repository is public.
+
+The first version that can update itself is 0.2.0, so it has to be installed by hand once. The setup isn't signed yet, so Windows SmartScreen may warn when it's run by hand; updates from the tray don't come through a browser, so they don't get that warning.
+
+Tests: `update.rs` unit tests (versions compare by number; `latest.txt` round-trips, ignores new keys, and refuses a missing or odd version, a setup name that doesn't match the version or points elsewhere, and a bad hash); `app.rs` unit tests (the menu lines in each state, a manual check reporting up to date, failed and newer; Update now downloading, locking an open and an opening vault, then installing; no unlocking while updating; a vault that won't lock stopping it; updating automatically staying quiet and waiting for no open vault and no open window; off, only offering); `settings.rs` (the new line). On Windows, `tray.rs` runs the tray against a small web server on 127.0.0.1: no releases (the check fails and says so), a `latest.txt` whose hash doesn't match the setup (refused, nothing kept), and a good one (downloaded, kept, then the stand-in setup fails to start and the tray says so). The installer test (`tools/test-install.ps1`) publishes its own setup as the next version on a local server, starts the installed tray pointed at it (`LOCKBOX_UPDATE_URL`, a test setting that also checks after 5 seconds), and checks the tray exits, the setup installs, the new tray starts, and Start when I sign in, turned off beforehand, stays off.
+
 ## Next: milestone 9, moving real files
 
 **First, a few checks on a real PC** (about 10 minutes; nothing uses Win+L or needs the PC on overnight):
 
 Done 2026-12-16: steps 1, 2, 3 and 5 passed (the setup, Lock and Unlock with the new windows). Step 4 is still to do.
 
-1. Get the setup: from the PR's CI run, Artifacts, `lockbox-setup` (or build it: `powershell -File tools/package.ps1`). If the tray is running, Exit it first. Run `Lockbox-Setup-0.1.0.exe`; SmartScreen may warn, since it isn't signed. If WinFsp 2.2 is already installed, no administrator question comes up.
+1. Get the setup: from the PR's CI run, Artifacts, `lockbox-setup` (or build it: `powershell -File tools/package.ps1`). If the tray is running, Exit it first. Run `Lockbox-Setup-<version>.exe`; SmartScreen may warn, since it isn't signed. If WinFsp 2.2 is already installed, no administrator question comes up.
 2. Right-click a small test folder (File Explorer, Show more options): Lock with Lockbox. Choose a password (Show password helps), save or copy the recovery key, click the two words it asks for, and read the result.
 3. Right-click the new `.lockbox` folder: Unlock with Lockbox should be there (and not on ordinary folders). Type the password; it opens on a drive letter. Right-click it again with it open: its files are shown.
 4. In the tray's menu, untick and tick Start when I sign in. Optional: sign out and back in (Start, your name, Sign out), and check the shield comes back.

@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::opener::OpenError;
 use crate::settings::{IDLE_CHOICES, TraySettings};
+use crate::update::{Release, UpdateState, Version};
 
 /// A vault's state as the tray sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +77,16 @@ pub enum Action {
     /// Start the tray when the user signs in (`true`), or stop doing so;
     /// then call [`App::start_at_sign_in_changed`].
     SetStartAtSignIn(bool),
+    /// Read the newest release's `latest.txt` on a worker thread, then
+    /// call [`App::update_checked`].
+    CheckForUpdate,
+    /// Download this release's setup and check its SHA-256 on a worker
+    /// thread, then call [`App::update_downloaded`].
+    DownloadUpdate(Release),
+    /// Every vault is locked: start this release's downloaded setup and
+    /// exit (the setup waits for the tray to end, then starts the new
+    /// one). Call [`App::install_failed`] if it can't start.
+    InstallUpdate(Release),
     /// Every vault is closed and the app was asked to exit.
     Quit,
 }
@@ -89,6 +100,7 @@ pub enum Trigger {
     Sleep,
     Idle,
     Exit,
+    Update,
 }
 
 /// A menu command. Its id is what the menu returns.
@@ -107,6 +119,9 @@ pub enum Command {
     ToggleSleep,
     SetIdle(u32),
     ToggleStartAtSignIn,
+    CheckForUpdates,
+    UpdateNow,
+    ToggleUpdateAutomatically,
     Exit,
 }
 
@@ -127,6 +142,9 @@ impl Command {
             Command::ToggleSleep => 5,
             Command::Exit => 6,
             Command::ToggleStartAtSignIn => 7,
+            Command::CheckForUpdates => 8,
+            Command::UpdateNow => 9,
+            Command::ToggleUpdateAutomatically => 10,
             Command::SetIdle(m) => IDLE_BASE + m,
             Command::Unlock(i) => v(i, 0),
             Command::Lock(i) => v(i, 1),
@@ -147,6 +165,9 @@ impl Command {
             5 => Command::ToggleSleep,
             6 => Command::Exit,
             7 => Command::ToggleStartAtSignIn,
+            8 => Command::CheckForUpdates,
+            9 => Command::UpdateNow,
+            10 => Command::ToggleUpdateAutomatically,
             id if (IDLE_BASE..IDLE_BASE + 24 * 60 + 1).contains(&id) => {
                 Command::SetIdle(id - IDLE_BASE)
             }
@@ -257,6 +278,18 @@ pub struct App {
     /// Whether the tray starts when the user signs in; `None` hides the
     /// menu line (not known, or not this system's business).
     pub start_at_sign_in: Option<bool>,
+    /// This program's version.
+    pub version: Version,
+    /// Whether this tray can update itself (the menu's update lines).
+    pub updates: bool,
+    /// Where updating stands.
+    pub update: UpdateState,
+    /// The check under way was started by the timer, not the menu.
+    check_automatic: bool,
+    /// Install the update as soon as it has downloaded ("Update now").
+    install_when_downloaded: bool,
+    /// Locking every vault in order to install the update.
+    installing: bool,
 }
 
 impl App {
@@ -284,6 +317,12 @@ impl App {
             quitting: false,
             hotkey_problem: None,
             start_at_sign_in: None,
+            version: Version::this(),
+            updates: false,
+            update: UpdateState::NotChecked,
+            check_automatic: false,
+            install_when_downloaded: false,
+            installing: false,
         };
         if let Err(e) = app.refresh(probe) {
             notices.push(notice("Lockbox's list of vaults", format!("{e:#}")));
@@ -355,10 +394,11 @@ impl App {
             .iter()
             .filter(|v| matches!(v.state, VaultState::Open(_)))
             .count();
+        let v = self.version;
         match open {
-            0 => "Lockbox: all vaults locked".to_string(),
-            1 => "Lockbox: 1 vault open".to_string(),
-            n => format!("Lockbox: {n} vaults open"),
+            0 => format!("Lockbox {v}: all vaults locked"),
+            1 => format!("Lockbox {v}: 1 vault open"),
+            n => format!("Lockbox {v}: {n} vaults open"),
         }
     }
 
@@ -506,6 +546,8 @@ impl App {
             ));
         }
         items.push(MenuItem::Separator);
+        items.extend(self.update_menu());
+        items.push(MenuItem::Separator);
         items.push(item(
             Command::Exit,
             if self.any_open() {
@@ -518,9 +560,68 @@ impl App {
         items
     }
 
+    /// The menu's lines about this version and updating.
+    fn update_menu(&self) -> Vec<MenuItem> {
+        let disabled = |label: String| MenuItem::Item {
+            id: 0,
+            label,
+            enabled: false,
+            checked: false,
+            default: false,
+        };
+        let mut items = Vec::new();
+        let mut version = format!("Lockbox version {}", self.version);
+        if self.updates {
+            let (line, note) = match &self.update {
+                UpdateState::NotChecked => (
+                    item(Command::CheckForUpdates, "Check for updates", true),
+                    None,
+                ),
+                UpdateState::Checking => (disabled("Checking for updates...".into()), None),
+                UpdateState::UpToDate => (
+                    item(Command::CheckForUpdates, "Check for updates", true),
+                    Some("up to date".to_string()),
+                ),
+                UpdateState::Available(r) | UpdateState::Ready(r) => (
+                    item(
+                        Command::UpdateNow,
+                        format!("Update now to {}", r.version),
+                        true,
+                    ),
+                    Some(format!("{} is out", r.version)),
+                ),
+                UpdateState::Downloading(r) => (
+                    disabled(format!("Downloading {}...", r.version)),
+                    Some(format!("{} is out", r.version)),
+                ),
+                UpdateState::Installing(r) => {
+                    (disabled(format!("Updating to {}...", r.version)), None)
+                }
+                UpdateState::Failed(_) => (
+                    item(Command::CheckForUpdates, "Check for updates", true),
+                    Some("couldn't check for updates".to_string()),
+                ),
+            };
+            if let Some(note) = note {
+                version = format!("{version} ({note})");
+            }
+            items.push(line);
+            items.push(check(
+                Command::ToggleUpdateAutomatically,
+                "Update automatically",
+                self.settings.update_automatically,
+            ));
+        }
+        items.push(disabled(version));
+        items
+    }
+
     /// A menu choice.
     pub fn command(&mut self, cmd: Command) -> Vec<Action> {
         let valid = |i: usize| i < self.vaults.len();
+        if self.installing && matches!(cmd, Command::Unlock(_) | Command::UnlockAll) {
+            return vec![];
+        }
         match cmd {
             Command::Unlock(i) if valid(i) && self.vaults[i].state == VaultState::Locked => {
                 vec![Action::AskPassword {
@@ -585,12 +686,177 @@ impl App {
                 Some(on) => vec![Action::SetStartAtSignIn(!on)],
                 None => vec![],
             },
+            Command::CheckForUpdates => self.check_for_updates(false),
+            Command::UpdateNow => match self.update.clone() {
+                UpdateState::Available(r) => {
+                    self.install_when_downloaded = true;
+                    self.update = UpdateState::Downloading(r.clone());
+                    vec![Action::DownloadUpdate(r)]
+                }
+                UpdateState::Ready(_) => self.begin_install(),
+                _ => vec![],
+            },
+            Command::ToggleUpdateAutomatically => {
+                self.settings.update_automatically = !self.settings.update_automatically;
+                self.save_settings()
+            }
             Command::Exit => {
                 self.quitting = true;
                 self.lock_all(Trigger::Exit)
             }
             _ => vec![],
         }
+    }
+
+    /// Checks for a newer Lockbox: from the menu (`automatic` false, which
+    /// reports the answer) or the daily timer (which reports nothing, and
+    /// downloads a newer one if updating automatically is on).
+    pub fn check_for_updates(&mut self, automatic: bool) -> Vec<Action> {
+        if !self.updates {
+            return vec![];
+        }
+        match self.update {
+            UpdateState::NotChecked | UpdateState::UpToDate | UpdateState::Failed(_) => {}
+            // A manual check after a newer one was found checks again (a
+            // still newer one may be out); otherwise one thing at a time.
+            UpdateState::Available(_) if !automatic => {}
+            _ => return vec![],
+        }
+        self.check_automatic = automatic;
+        self.update = UpdateState::Checking;
+        vec![Action::CheckForUpdate]
+    }
+
+    /// The newest release's `latest.txt`, or why it couldn't be read.
+    pub fn update_checked(&mut self, result: Result<Release, String>) -> Vec<Action> {
+        if self.update != UpdateState::Checking {
+            return vec![];
+        }
+        let manual = !self.check_automatic;
+        match result {
+            Ok(r) if r.version > self.version => {
+                if self.settings.update_automatically {
+                    self.update = UpdateState::Downloading(r.clone());
+                    let mut actions = vec![Action::DownloadUpdate(r.clone())];
+                    if manual {
+                        actions.push(notice(
+                            &format!("Lockbox {} is out", r.version),
+                            "Downloading it; it installs when no vault is open, or choose \
+                             Update now on the menu.",
+                        ));
+                    }
+                    actions
+                } else {
+                    self.update = UpdateState::Available(r.clone());
+                    if manual {
+                        vec![notice(
+                            &format!("Lockbox {} is out", r.version),
+                            "Choose Update now on the menu to install it.",
+                        )]
+                    } else {
+                        vec![]
+                    }
+                }
+            }
+            Ok(_) => {
+                self.update = UpdateState::UpToDate;
+                if manual {
+                    vec![notice(
+                        "Lockbox is up to date",
+                        format!("Version {} is the newest.", self.version),
+                    )]
+                } else {
+                    vec![]
+                }
+            }
+            Err(e) => {
+                self.update = UpdateState::Failed(e.clone());
+                if manual {
+                    vec![notice("Couldn't check for updates", e)]
+                } else {
+                    vec![]
+                }
+            }
+        }
+    }
+
+    /// The setup finished downloading and its SHA-256 matched, or why not.
+    pub fn update_downloaded(&mut self, result: Result<(), String>) -> Vec<Action> {
+        let UpdateState::Downloading(r) = self.update.clone() else {
+            return vec![];
+        };
+        match result {
+            Ok(()) => {
+                self.update = UpdateState::Ready(r);
+                if std::mem::take(&mut self.install_when_downloaded) {
+                    self.begin_install()
+                } else {
+                    vec![]
+                }
+            }
+            Err(e) => {
+                self.update = UpdateState::Failed(e.clone());
+                if std::mem::take(&mut self.install_when_downloaded) {
+                    vec![notice("Couldn't download the update", e)]
+                } else {
+                    vec![]
+                }
+            }
+        }
+    }
+
+    /// Called every few seconds: installs a downloaded update by itself
+    /// when updating automatically is on, no vault is open and no window
+    /// (`asking`) is waiting for an answer.
+    pub fn update_tick(&mut self, asking: bool) -> Vec<Action> {
+        let ready = matches!(self.update, UpdateState::Ready(_));
+        if ready
+            && self.settings.update_automatically
+            && !self.installing
+            && !self.quitting
+            && !asking
+            && !self.any_open()
+        {
+            self.begin_install()
+        } else {
+            vec![]
+        }
+    }
+
+    /// Locks every vault, then installs.
+    fn begin_install(&mut self) -> Vec<Action> {
+        let UpdateState::Ready(r) = self.update.clone() else {
+            return vec![];
+        };
+        self.installing = true;
+        self.update = UpdateState::Installing(r);
+        let mut actions = vec![];
+        if self.any_open() {
+            actions.push(notice(
+                "Updating Lockbox",
+                "Locking your vaults first. Lockbox starts again once it has updated.",
+            ));
+        }
+        actions.extend(self.lock_all(Trigger::Update));
+        actions.extend(self.install_if_locked());
+        actions
+    }
+
+    fn install_if_locked(&mut self) -> Vec<Action> {
+        match &self.update {
+            UpdateState::Installing(r) if self.installing && !self.any_open() => {
+                self.installing = false;
+                vec![Action::InstallUpdate(r.clone())]
+            }
+            _ => vec![],
+        }
+    }
+
+    /// The setup couldn't be started.
+    pub fn install_failed(&mut self, problem: String) -> Vec<Action> {
+        self.installing = false;
+        self.update = UpdateState::Failed(problem.clone());
+        vec![notice("Lockbox didn't update", problem)]
     }
 
     fn save_settings(&mut self) -> Vec<Action> {
@@ -633,6 +899,9 @@ impl App {
         vaults: &[PathBuf],
         password: Zeroizing<String>,
     ) -> Vec<Action> {
+        if self.installing {
+            return vec![];
+        }
         let password = Arc::new(password);
         let batch = vaults.len() > 1;
         let mut actions = Vec::new();
@@ -667,7 +936,7 @@ impl App {
         match result {
             Ok(at) => {
                 v.state = VaultState::Open(Some(at));
-                if std::mem::take(&mut v.close_when_open) || self.quitting {
+                if std::mem::take(&mut v.close_when_open) || self.quitting || self.installing {
                     return self.lock_one(i);
                 }
                 vec![]
@@ -676,7 +945,12 @@ impl App {
                 v.state = VaultState::Locked;
                 let name = v.entry.display_name();
                 let mut actions = Vec::new();
-                if e.wrong_password && !v.in_batch && !v.close_when_open && !self.quitting {
+                if e.wrong_password
+                    && !v.in_batch
+                    && !v.close_when_open
+                    && !self.quitting
+                    && !self.installing
+                {
                     actions.push(Action::AskPassword {
                         vaults: vec![v.entry.path.clone()],
                         title: format!("Unlock {name}"),
@@ -693,6 +967,7 @@ impl App {
                 }
                 v.close_when_open = false;
                 actions.extend(self.quit_if_done());
+                actions.extend(self.install_if_locked());
                 actions
             }
         }
@@ -716,10 +991,20 @@ impl App {
                         // Don't leave without saying; the vault stays open.
                         self.quitting = false;
                     }
+                    if std::mem::take(&mut self.installing)
+                        && let UpdateState::Installing(r) = self.update.clone()
+                    {
+                        self.update = UpdateState::Ready(r);
+                        actions.push(notice(
+                            "Lockbox didn't update",
+                            "A vault didn't lock. Lock it, then choose Update now again.",
+                        ));
+                    }
                 }
             }
         }
         actions.extend(self.quit_if_done());
+        actions.extend(self.install_if_locked());
         actions
     }
 
@@ -1034,7 +1319,10 @@ mod tests {
 
         open_ok(&mut app, &s.a, "V:\\");
         assert_eq!(app.vaults()[0].state, VaultState::Open(Some("V:\\".into())));
-        assert_eq!(app.tooltip(), "Lockbox: 1 vault open");
+        assert_eq!(
+            app.tooltip(),
+            format!("Lockbox {}: 1 vault open", Version::this())
+        );
         let actions = app.command(Command::Show(0));
         assert!(matches!(&actions[..], [Action::ShowFolder(p)] if p == "V:\\"));
         // Not locked, so no second unlock.
@@ -1045,7 +1333,10 @@ mod tests {
         assert_eq!(app.vaults()[0].state, VaultState::Closing);
         assert!(app.close_finished(&s.a, Ok(())).is_empty());
         assert_eq!(app.vaults()[0].state, VaultState::Locked);
-        assert_eq!(app.tooltip(), "Lockbox: all vaults locked");
+        assert_eq!(
+            app.tooltip(),
+            format!("Lockbox {}: all vaults locked", Version::this())
+        );
     }
 
     #[test]
@@ -1372,6 +1663,7 @@ mod tests {
                 "Lock all",
                 "Add a vault...",
                 "Lock automatically",
+                &format!("Lockbox version {}", Version::this()),
                 "Exit"
             ]
         );
@@ -1490,5 +1782,225 @@ mod tests {
             "{actions:?}"
         );
         assert_eq!(has_line(&app), Some(true));
+    }
+
+    fn release(v: &str) -> Release {
+        let version = Version::parse(v).unwrap();
+        Release {
+            version,
+            setup: crate::update::setup_name(version),
+            sha256: [7; 32],
+        }
+    }
+
+    fn updating_app(s: &Setup, auto: bool) -> App {
+        let mut app = app(s);
+        app.updates = true;
+        app.version = Version::parse("0.2.0").unwrap();
+        app.settings.update_automatically = auto;
+        app
+    }
+
+    fn labels(menu: &[MenuItem]) -> Vec<String> {
+        menu.iter()
+            .filter_map(|m| match m {
+                MenuItem::Item { label, .. } | MenuItem::Submenu { label, .. } => {
+                    Some(label.clone())
+                }
+                MenuItem::Separator => None,
+            })
+            .collect()
+    }
+
+    fn notices(actions: &[Action]) -> Vec<String> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Notify { title, .. } => Some(title.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_menu_shows_the_version_and_a_manual_check_reports_back() {
+        let s = setup();
+        let mut app = updating_app(&s, false);
+        let l = labels(&app.menu());
+        assert!(l.contains(&"Check for updates".to_string()), "{l:?}");
+        assert!(l.contains(&"Update automatically".to_string()), "{l:?}");
+        assert!(l.contains(&"Lockbox version 0.2.0".to_string()), "{l:?}");
+        assert_eq!(app.tooltip(), "Lockbox 0.2.0: all vaults locked");
+
+        // Up to date.
+        let actions = app.command(Command::CheckForUpdates);
+        assert!(
+            matches!(&actions[..], [Action::CheckForUpdate]),
+            "{actions:?}"
+        );
+        assert_eq!(app.update, UpdateState::Checking);
+        assert!(labels(&app.menu()).contains(&"Checking for updates...".to_string()));
+        // A second click while checking does nothing.
+        assert!(app.command(Command::CheckForUpdates).is_empty());
+        let actions = app.update_checked(Ok(release("0.2.0")));
+        assert_eq!(notices(&actions), ["Lockbox is up to date"]);
+        assert!(labels(&app.menu()).contains(&"Lockbox version 0.2.0 (up to date)".to_string()));
+
+        // Couldn't check.
+        app.command(Command::CheckForUpdates);
+        let actions = app.update_checked(Err("no answer".into()));
+        assert_eq!(notices(&actions), ["Couldn't check for updates"]);
+        assert!(matches!(app.update, UpdateState::Failed(_)));
+
+        // A newer one, with updating automatically off: offered, not fetched.
+        app.command(Command::CheckForUpdates);
+        let actions = app.update_checked(Ok(release("0.10.0")));
+        assert_eq!(notices(&actions), ["Lockbox 0.10.0 is out"]);
+        assert_eq!(app.update, UpdateState::Available(release("0.10.0")));
+        let l = labels(&app.menu());
+        assert!(l.contains(&"Update now to 0.10.0".to_string()), "{l:?}");
+        assert!(
+            l.contains(&"Lockbox version 0.2.0 (0.10.0 is out)".to_string()),
+            "{l:?}"
+        );
+        // Ticking "Update automatically" saves it.
+        app.command(Command::ToggleUpdateAutomatically);
+        assert!(
+            TraySettings::load_from(s.dir.path())
+                .unwrap()
+                .0
+                .update_automatically
+        );
+    }
+
+    #[test]
+    fn update_now_downloads_locks_everything_then_installs() {
+        let s = setup();
+        let mut app = updating_app(&s, false);
+        app.command(Command::CheckForUpdates);
+        app.update_checked(Ok(release("0.3.0")));
+        // A vault is open, another opening.
+        app.command(Command::Unlock(0));
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        app.password_entered(std::slice::from_ref(&s.b), pw("pw"));
+
+        let actions = app.command(Command::UpdateNow);
+        assert!(
+            matches!(&actions[..], [Action::DownloadUpdate(r)] if r.version.to_string() == "0.3.0"),
+            "{actions:?}"
+        );
+        assert!(labels(&app.menu()).contains(&"Downloading 0.3.0...".to_string()));
+
+        let actions = app.update_downloaded(Ok(()));
+        assert_eq!(closes(&actions), vec![s.a.clone()]);
+        assert_eq!(notices(&actions), ["Updating Lockbox"]);
+        assert!(matches!(app.update, UpdateState::Installing(_)));
+        // No unlocking while it updates.
+        assert!(app.command(Command::UnlockAll).is_empty());
+        assert!(app.command(Command::Unlock(0)).is_empty());
+
+        // The first vault locks; the second finishes opening, so it locks too.
+        assert!(app.close_finished(&s.a, Ok(())).is_empty());
+        let actions = app.open_finished(&s.b, Ok("W:\\".into()));
+        assert_eq!(closes(&actions), vec![s.b.clone()]);
+        let actions = app.close_finished(&s.b, Ok(()));
+        assert!(
+            matches!(&actions[..], [Action::InstallUpdate(r)] if r.version.to_string() == "0.3.0"),
+            "{actions:?}"
+        );
+    }
+
+    #[test]
+    fn a_vault_that_wont_lock_stops_the_update() {
+        let s = setup();
+        let mut app = updating_app(&s, false);
+        app.command(Command::CheckForUpdates);
+        app.update_checked(Ok(release("0.3.0")));
+        app.command(Command::Unlock(0));
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        app.command(Command::UpdateNow);
+        app.update_downloaded(Ok(()));
+        let actions = app.close_finished(&s.a, Err("busy".into()));
+        assert_eq!(
+            notices(&actions),
+            ["Taxes didn't lock", "Lockbox didn't update"]
+        );
+        assert_eq!(app.update, UpdateState::Ready(release("0.3.0")));
+        // Unlocking works again; Update now tries again.
+        assert!(!app.command(Command::Unlock(1)).is_empty());
+        app.close_finished(&s.a, Ok(()));
+        let actions = app.command(Command::UpdateNow);
+        assert!(
+            matches!(&actions[..], [Action::InstallUpdate(_)]),
+            "{actions:?}"
+        );
+        // The setup didn't start.
+        let actions = app.install_failed("not there".into());
+        assert_eq!(notices(&actions), ["Lockbox didn't update"]);
+        assert!(matches!(app.update, UpdateState::Failed(_)));
+    }
+
+    #[test]
+    fn updating_automatically_downloads_quietly_and_installs_when_nothing_is_open() {
+        let s = setup();
+        let mut app = updating_app(&s, true);
+        let actions = app.check_for_updates(true);
+        assert!(matches!(&actions[..], [Action::CheckForUpdate]));
+        // Up to date or failing: nothing said.
+        assert!(app.update_checked(Ok(release("0.1.9"))).is_empty());
+        assert_eq!(app.update, UpdateState::UpToDate);
+        app.check_for_updates(true);
+        assert!(app.update_checked(Err("offline".into())).is_empty());
+
+        app.check_for_updates(true);
+        let actions = app.update_checked(Ok(release("0.2.1")));
+        assert!(
+            matches!(&actions[..], [Action::DownloadUpdate(_)]),
+            "{actions:?}"
+        );
+        // While downloading, the timer doesn't check again.
+        assert!(app.check_for_updates(true).is_empty());
+        // A failed download is retried at the next check, without a word.
+        assert!(app.update_downloaded(Err("cut off".into())).is_empty());
+        app.check_for_updates(true);
+        app.update_checked(Ok(release("0.2.1")));
+        assert!(app.update_downloaded(Ok(())).is_empty());
+        assert_eq!(app.update, UpdateState::Ready(release("0.2.1")));
+
+        // Waits while a vault is open or a window is waiting for an answer.
+        app.command(Command::Unlock(0));
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        assert!(app.update_tick(false).is_empty());
+        app.command(Command::Lock(0));
+        app.close_finished(&s.a, Ok(()));
+        assert!(app.update_tick(true).is_empty());
+        let actions = app.update_tick(false);
+        assert!(
+            matches!(&actions[..], [Action::InstallUpdate(_)]),
+            "{actions:?}"
+        );
+
+        // Turned off: a downloaded update waits for Update now.
+        let mut app = updating_app(&s, false);
+        app.update = UpdateState::Ready(release("0.2.1"));
+        assert!(app.update_tick(false).is_empty());
+        // And the timer's checks don't download.
+        app.update = UpdateState::NotChecked;
+        app.check_for_updates(true);
+        assert!(app.update_checked(Ok(release("0.2.1"))).is_empty());
+        assert_eq!(app.update, UpdateState::Available(release("0.2.1")));
+    }
+
+    #[test]
+    fn without_updates_only_the_version_shows() {
+        let s = setup();
+        let mut app = app(&s);
+        let l = labels(&app.menu());
+        assert!(!l.iter().any(|l| l.contains("update")), "{l:?}");
+        assert!(app.check_for_updates(false).is_empty());
+        assert!(app.command(Command::CheckForUpdates).is_empty());
     }
 }

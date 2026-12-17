@@ -11,7 +11,7 @@ mod common;
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -179,6 +179,7 @@ fn the_tray_unlocks_a_vault_and_every_trigger_locks_it() {
                 },
                 prompter: Box::new(answers),
                 startup: None,
+                updates: None,
             };
             win::run(options, move |h| tx.send(h).unwrap())
         })
@@ -187,7 +188,10 @@ fn the_tray_unlocks_a_vault_and_every_trigger_locks_it() {
     let first = tray.snapshot();
     assert_eq!(first.vaults.len(), 1);
     assert_eq!(*state(&first), VaultState::Locked);
-    assert_eq!(first.tooltip, "Lockbox: all vaults locked");
+    assert_eq!(
+        first.tooltip,
+        format!("Lockbox {}: all vaults locked", env!("CARGO_PKG_VERSION"))
+    );
 
     // A wrong password asks again, saying so; then it opens on a drive
     // letter (the default).
@@ -203,7 +207,10 @@ fn the_tray_unlocks_a_vault_and_every_trigger_locks_it() {
         fs::read(Path::new(&at).join("return.txt")).unwrap(),
         b"owed nothing"
     );
-    assert_eq!(tray.snapshot().tooltip, "Lockbox: 1 vault open");
+    assert_eq!(
+        tray.snapshot().tooltip,
+        format!("Lockbox {}: 1 vault open", env!("CARGO_PKG_VERSION"))
+    );
     tray.choose(Command::Show(0));
     tray.wait_for(WAIT, |_| !answers.shown.lock().unwrap().is_empty())
         .unwrap();
@@ -316,6 +323,16 @@ fn start_tray(
     answers: &Answers,
     startup: Option<win::Startup>,
 ) -> (Handle, std::thread::JoinHandle<anyhow::Result<()>>) {
+    start_tray_with(config, answers, startup, None)
+}
+
+/// Starts a tray on its own thread with `startup` and `updates` set.
+fn start_tray_with(
+    config: &Path,
+    answers: &Answers,
+    startup: Option<win::Startup>,
+    updates: Option<win::Updates>,
+) -> (Handle, std::thread::JoinHandle<anyhow::Result<()>>) {
     let (tx, rx) = std::sync::mpsc::channel();
     let thread = {
         let (config, answers) = (config.to_path_buf(), answers.clone());
@@ -328,6 +345,7 @@ fn start_tray(
                 },
                 prompter: Box::new(answers),
                 startup,
+                updates,
             };
             win::run(options, move |h| tx.send(h).unwrap())
         })
@@ -428,4 +446,146 @@ fn unlock_with_lockbox_asks_the_running_tray() {
     tray.choose(Command::Exit);
     thread.join().unwrap().unwrap();
     assert!(!lockbox_mount::is_mounted(&vault));
+}
+
+/// A tiny web server on 127.0.0.1 standing in for GitHub's releases: it
+/// answers each path in `files` with 200 and its body, anything else with
+/// 404, and counts the requests.
+struct Releases {
+    url: String,
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Releases {
+    fn serve(files: Vec<(String, Vec<u8>)>) -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/releases", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                seen.lock().unwrap().push(path.clone());
+                let found = files.iter().find(|(p, _)| *p == path);
+                let (status, body): (&str, &[u8]) = match found {
+                    Some((_, body)) => ("200 OK", body),
+                    None => ("404 Not Found", b"not here"),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(body);
+            }
+        });
+        Self { url, requests }
+    }
+}
+
+#[test]
+fn the_tray_checks_for_and_downloads_an_update() {
+    use lockbox_tray::update::{self, Release, UpdateState, Version};
+
+    let env = Env::new();
+    let config = env.path("config");
+    fs::create_dir_all(&config).unwrap();
+    // Updating automatically is off, so only the menu starts things.
+    fs::write(config.join("tray.txt"), "update_automatically=no\n").unwrap();
+    let this = Version::this();
+    let newer = Version {
+        patch: this.patch + 1,
+        ..this
+    };
+    let setup = b"a stand-in for the setup".repeat(10_000);
+    let release = Release {
+        version: newer,
+        setup: update::setup_name(newer),
+        sha256: update::sha256(&setup),
+    };
+    let tampered = Release {
+        sha256: update::sha256(b"something else"),
+        ..release.clone()
+    };
+    let latest = "/releases/latest/download/latest.txt".to_string();
+    let setup_path = format!("/releases/download/v{newer}/{}", release.setup);
+    let server = Releases::serve(vec![
+        (latest.clone(), release.to_text().into_bytes()),
+        (setup_path.clone(), setup.clone()),
+    ]);
+    // A second server whose latest.txt doesn't match its setup.
+    let bad = Releases::serve(vec![
+        (latest.clone(), tampered.to_text().into_bytes()),
+        (setup_path.clone(), setup.clone()),
+    ]);
+    // And one with no releases at all.
+    let none = Releases::serve(vec![]);
+
+    let dir = env.path("updates");
+    let answers = Answers::default();
+    for (releases, expect) in [(&none, "none"), (&bad, "bad"), (&server, "good")] {
+        let (tray, thread) = start_tray_with(
+            &config,
+            &answers,
+            None,
+            Some(win::Updates {
+                releases: releases.url.clone(),
+                dir: dir.clone(),
+                first_check: Duration::from_secs(3600),
+            }),
+        );
+        assert_eq!(tray.snapshot().update, UpdateState::NotChecked);
+        tray.choose(Command::CheckForUpdates);
+        let s = tray
+            .wait_for(WAIT, |s| {
+                !matches!(s.update, UpdateState::NotChecked | UpdateState::Checking)
+            })
+            .unwrap();
+        match expect {
+            "none" => {
+                assert!(
+                    matches!(&s.update, UpdateState::Failed(e) if e.contains("404")),
+                    "{s:?}"
+                );
+                assert!(
+                    s.notices
+                        .iter()
+                        .any(|(t, _)| t == "Couldn't check for updates")
+                );
+            }
+            _ => {
+                assert!(
+                    matches!(&s.update, UpdateState::Available(r) if r.version == newer),
+                    "{s:?}"
+                );
+                // Update now downloads, checks and (for the good one) gets
+                // as far as starting the setup, which isn't a real one, so
+                // that fails and says so.
+                tray.choose(Command::UpdateNow);
+                let s = tray
+                    .wait_for(WAIT, |s| matches!(s.update, UpdateState::Failed(_)))
+                    .unwrap_or_else(|| panic!("{:?}", tray.snapshot()));
+                let UpdateState::Failed(problem) = &s.update else {
+                    unreachable!()
+                };
+                if expect == "bad" {
+                    assert!(problem.contains("SHA-256"), "{problem}");
+                    assert!(!dir.join(&release.setup).exists());
+                } else {
+                    assert!(problem.contains("can't start the setup"), "{problem}");
+                    assert_eq!(fs::read(dir.join(&release.setup)).unwrap(), setup);
+                }
+            }
+        }
+        tray.choose(Command::Exit);
+        thread.join().unwrap().unwrap();
+    }
+    assert!(server.requests.lock().unwrap().contains(&setup_path));
 }

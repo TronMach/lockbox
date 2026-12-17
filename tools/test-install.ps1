@@ -1,7 +1,7 @@
 # Installs Lockbox from its setup, checks the install works, updates it and
 # uninstalls it (CI's "Installer" job; PowerShell 7).
 #
-#   pwsh -File tools/test-install.ps1 [-Setup target\installer\Lockbox-Setup-0.1.0.exe]
+#   pwsh -File tools/test-install.ps1 [-Setup target\installer\Lockbox-Setup-0.2.0.exe]
 #
 # It installs into, and uninstalls from, the account running it, and may
 # install WinFsp: meant for a throwaway machine. It refuses to run outside CI
@@ -140,6 +140,54 @@ try {
     Stop-Process -Id $tray.Id
     $tray.WaitForExit()
     $tray = $null
+
+    Step "The tray updates itself from a release (a local copy of GitHub's)"
+    # This setup, published as the next version on a local web server.
+    $installed = [version]([System.IO.Path]::GetFileNameWithoutExtension($Setup) -replace '^Lockbox-Setup-', '')
+    $newer = "$($installed.Major).$($installed.Minor).$($installed.Build + 1)"
+    $serve = Join-Path $work 'serve'
+    $rel = Join-Path $serve 'releases'
+    $setupName = "Lockbox-Setup-$newer.exe"
+    New-Item -ItemType Directory -Force -Path (Join-Path $rel "download\v$newer"), (Join-Path $rel 'latest\download') | Out-Null
+    Copy-Item $Setup (Join-Path $rel "download\v$newer\$setupName")
+    $sha = (Get-FileHash $Setup -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -Path (Join-Path $rel 'latest\download\latest.txt') -Encoding ascii -NoNewline `
+        -Value "version=$newer`nsetup=$setupName`nsha256=$sha`n"
+    $port = 8765
+    $server = Start-Process -FilePath python -PassThru -WindowStyle Hidden -ArgumentList @(
+        '-m', 'http.server', "$port", '--bind', '127.0.0.1', '--directory', "`"$serve`"")
+    try {
+        # Turned off since installing: the update must leave it off.
+        Remove-ItemProperty -Path $RunKey -Name 'Lockbox'
+        $updates = Join-Path $env:LOCALAPPDATA 'Lockbox\updates'
+        Remove-Item -Recurse -Force $updates -ErrorAction SilentlyContinue
+        $env:LOCKBOX_UPDATE_URL = "http://127.0.0.1:$port/releases"
+        $tray = Start-Process -FilePath $trayExe -PassThru
+        $env:LOCKBOX_UPDATE_URL = $null
+        # It checks 5 seconds after starting, downloads, and with no vault
+        # open starts the setup and exits.
+        Check ($tray.WaitForExit(180000)) 'the tray handed over to the setup and exited'
+        $old = $tray.Id
+        $tray = $null
+    } finally {
+        # Stop serving before the new tray's own first check.
+        Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
+    }
+    $log = Join-Path $updates 'setup.log'
+    $deadline = (Get-Date).AddSeconds(180)
+    $new = $null
+    while (-not $new -and (Get-Date) -lt $deadline) {
+        $new = Get-Process lockbox-tray -ErrorAction SilentlyContinue | Where-Object Id -ne $old | Select-Object -First 1
+        if (-not $new) { Start-Sleep -Seconds 1 }
+    }
+    if (Test-Path $log) { Copy-Item $log (Join-Path $logs 'update-from-tray.log') }
+    Check (Test-Path (Join-Path $updates $setupName)) 'the setup was downloaded'
+    Check ((Test-Path $log) -and ((Get-Content -Raw $log) -match 'Installation process succeeded')) 'the setup installed'
+    Check ($null -ne $new) 'the new tray started'
+    Check ($null -eq (Get-RegValue $RunKey 'Lockbox')) 'starting at sign-in stayed off'
+    Check ((& $lockbox menu status | Out-String).Trim().StartsWith('on: ')) 'the right-click menu stayed'
+    Stop-Process -Id $new.Id
+    $new.WaitForExit()
 
     Step 'Update over it, without starting at sign-in'
     $code = Invoke-Setup 'menu' 'update.log'

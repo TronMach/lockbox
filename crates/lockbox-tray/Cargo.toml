@@ -17,12 +17,14 @@ lockbox-mount = { path = "../lockbox-mount" }
 lockbox-ui = { path = "../lockbox-ui" }
 lockbox-vault = { path = "../lockbox-vault" }
 anyhow = "1"
+sha2 = { version = "0.11", default-features = false }
 zeroize = "1.9"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
