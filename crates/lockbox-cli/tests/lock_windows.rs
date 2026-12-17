@@ -162,7 +162,7 @@ fn a_problem_is_shown_in_a_window() {
     let w = window("Lockbox: Not there");
     assert_eq!(w.text(notice::ID_HEADING), "Lockbox couldn't finish");
     let text = w.text(notice::ID_TEXT);
-    assert!(text.contains("isn't a folder"), "{text}");
+    assert!(text.contains("no file or folder at"), "{text}");
     w.ok();
     failed(&finished(child));
 }
