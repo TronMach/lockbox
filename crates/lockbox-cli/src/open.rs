@@ -64,7 +64,11 @@ pub fn run(path: &Path, drive: Option<char>, at_folder: bool) -> Result<()> {
         .filter(|o| o.is_file)
         .and_then(|o| o.path.file_name())
         .map(|n| n.to_string_lossy().into_owned());
-    let fs = VaultFs::new(vault, |problem| eprintln!("lockbox: {problem}"))?;
+    let vault_name = root
+        .file_name()
+        .map(|n| n.to_string_lossy().trim_end_matches(".lockbox").to_string())
+        .unwrap_or_default();
+    let fs = VaultFs::new(vault, move |problem| report(&vault_name, problem))?;
     let at = match (vaults::where_to_open(&root, drive, at_folder), &original) {
         (OpenAt::Drive(d), _) => MountAt::Drive(d),
         (OpenAt::Folder, Some(o)) if o.is_file => {
@@ -109,4 +113,34 @@ pub fn run(path: &Path, drive: Option<char>, at_folder: bool) -> Result<()> {
     })?;
     eprintln!("Locked again: {} is closed.", root.display());
     Ok(())
+}
+
+/// Writes a problem to the log; a save that failed is also shown in a
+/// window, since the program that saved the file wasn't told.
+fn report(vault: &str, problem: &str) {
+    eprintln!("lockbox: {problem}");
+    #[cfg(windows)]
+    if problem.contains("couldn't be saved") {
+        show_save_problem(vault, problem);
+    }
+    #[cfg(not(windows))]
+    let _ = vault;
+}
+
+/// Shows one window at a time about saves that failed, on a thread of its
+/// own so the drive keeps working while it's up.
+#[cfg(windows)]
+fn show_save_problem(vault: &str, problem: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static SHOWING: AtomicBool = AtomicBool::new(false);
+    if std::env::var_os("LOCKBOX_NO_SAVE_WINDOWS").is_some() || SHOWING.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    let title = format!("Lockbox: {vault}");
+    let text = problem.to_string();
+    std::thread::spawn(move || {
+        lockbox_ui::notice::notice(&title, "A file couldn't be saved", &text);
+        SHOWING.store(false, Ordering::SeqCst);
+    });
 }

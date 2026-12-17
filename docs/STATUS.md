@@ -346,6 +346,18 @@ A vault on a USB drive works like one on the PC's own drive, and on any PC that 
 
 Tests: `volume.rs` (drive letters from Windows' unit mask, the FAT32 limit, drive roots); `config.rs` (`volume=` saved, read, and an unreadable one ignored); `app.rs` with drives as folders (a vault found under another letter by its serial number and not mistaken for another drive's vault of the same name; a new drive's vault added once, with a notice, and an open vault's drive letter skipped; removing a drive locks only the vaults on it and says when each is locked, or that one didn't; a vault pulled out while open says so once); on Windows with WinFsp, `mount.rs` (a vault whose header disappears closes itself, and what was saved is there afterwards) and `tray.rs` (a drive letter made with `subst` stands in for a USB drive: another PC's empty tray adds the vault from it and opens it, and the same folder under another letter moves the entry). Ejecting a real USB drive needs a real one, so it's a check on the PC.
 
+### When a save fails (2026-12-17)
+
+Windows asks the drive to save a file when the program closes it, and that step can't return an error, so a save that failed there used to go unnoticed: the changes were dropped at the last close, and a program that saves by writing a new copy and renaming it over the old file then renamed the empty copy over it.
+
+- **The changes are kept:** when the last close can't save, the file stays open inside the drive with its changes (`unsaved` in `fs.rs`). The folder listing and a new handle show the changes, and the next close, flush or rename tries the save again.
+- **The rename is refused:** a file whose save failed can't be renamed until it saves, so the program that renames a new copy over the old file gets an error (its "couldn't save" message), and the old file stays as it was in the vault.
+- **A window says so:** `lockbox unlock` shows "A file couldn't be saved" with the reason (one window at a time, on a thread of its own so the drive keeps working). `LOCKBOX_NO_SAVE_WINDOWS` turns the window off. A flush (`FlushFileBuffers`) already returned the error to the program.
+- **At lock:** the drive tries once more to save every file with changes (`save_before_closing`), and names the ones it still can't.
+- Most failures (a full disk, FAT32's 4 GB limit, a removed drive) already show up while the program writes, since the changes go into a file on the vault's disk as they're written; this covers the ones that only show up at the save (a long path, a file held by another program, a copy that doesn't read back).
+
+Tests: `readwrite.rs` (with saves switched off by `fail_saves`: the changes are kept and shown, a rename over the saved file is refused and it stays as it was, both go through once saving works; changes still unsaved when the vault closes are reported, then saved).
+
 ### Faster saves of big files (2026-12-17)
 
 A save of a big file now writes only the chunks that changed into the file where it is, instead of a whole new encrypted copy. A 1-byte change to a 10 GB file writes one 64 KiB chunk and a small table, not 10 GB.
@@ -381,4 +393,4 @@ Done 2026-12-16: steps 1, 2, 3 and 5 passed (the setup, Lock and Unlock with the
 
 Noticed while testing milestone 8, fixed 2026-12-17: two vaults opening at the same moment on "the highest free drive letter" could both pick the same letter, and the second hid the first; the tray's Unlock all opens vaults at the same time. Now every mount on a drive letter first claims it with a named mutex (`Local\Lockbox.Drive.<letter>`), held for as long as it's mounted and let go by Windows even if the process is killed. A second vault looking at the same moment finds the claim and takes the next letter down; `--drive X` on a claimed letter says another vault is using it. Tests: `win.rs` (a held letter can't be claimed again, the next claim gets another letter, and it's free once let go) and, on Windows with WinFsp, `tray.rs` (Unlock all opens two vaults with one password on two different letters, each showing its own files).
 
-Open question from 2026-12-12, still undecided: a save that fails leaves a readable 0-byte file in its place rather than an error to the program. Milestones 7 and 8 didn't touch saving.
+Settled 2026-12-17 (see "When a save fails"): a save that fails no longer leaves an empty file in place of the program's changes.

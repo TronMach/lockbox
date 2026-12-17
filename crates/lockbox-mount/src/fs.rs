@@ -170,6 +170,12 @@ struct FileInner {
     reader: Option<OpenFile>,
     /// Unsaved changes.
     draft: Option<Draft>,
+    /// Why the changes couldn't be saved when the program closed the file.
+    /// They're kept (the file stays in [`Tree::open`]) and saved again at
+    /// the next close, flush or rename; until then the file can't be
+    /// renamed, so a program that saves by renaming a new copy over the old
+    /// file gets an error instead of replacing it with what's in the vault.
+    unsaved: Option<String>,
 }
 
 impl FileState {
@@ -181,6 +187,7 @@ impl FileState {
                 deleted: false,
                 reader: None,
                 draft: None,
+                unsaved: None,
             }),
         })
     }
@@ -225,6 +232,8 @@ pub struct VaultFs {
     /// Saves in place are written into the file at once (false only in
     /// tests, to leave what a crash after the commit would).
     apply_saves: AtomicBool,
+    /// For tests: every save fails.
+    fail_saves: AtomicBool,
 }
 
 /// The size from which files are made updatable: [`updates::UPDATABLE_FROM`],
@@ -322,6 +331,7 @@ impl VaultFs {
             report: Box::new(report),
             updatable_from: AtomicU64::new(updatable_from()),
             apply_saves: AtomicBool::new(true),
+            fail_saves: AtomicBool::new(false),
         })
     }
 
@@ -329,6 +339,12 @@ impl VaultFs {
     #[doc(hidden)]
     pub fn set_updatable_from(&self, bytes: u64) {
         self.updatable_from.store(bytes, Ordering::Relaxed);
+    }
+
+    /// For tests: every save fails while `on`.
+    #[doc(hidden)]
+    pub fn fail_saves(&self, on: bool) {
+        self.fail_saves.store(on, Ordering::Relaxed);
     }
 
     /// For tests: saves in place stop right after their commit, as a crash
@@ -680,13 +696,17 @@ impl VaultFs {
         if inner.draft.is_some()
             && let Err(e) = self.save(&mut inner)
         {
+            // Keep the changes: the next open sees them, and the next
+            // close, flush or rename tries the save again.
             (self.report)(&format!(
-                "changes to {:?} couldn't be saved: {e}",
+                "changes to {:?} couldn't be saved: {e}. They're kept while the vault is \
+                 open, and saving is tried again when the file is next closed or the vault \
+                 is locked",
                 inner.node.name
             ));
-            if let Some(draft) = inner.draft.take() {
-                draft.discard();
-            }
+            inner.unsaved = Some(e.to_string());
+            inner.reader = None;
+            return;
         }
         inner.reader = None;
         let node = inner.node.clone();
@@ -710,6 +730,11 @@ impl VaultFs {
         let Some(draft) = inner.draft.as_mut() else {
             return Ok(());
         };
+        if self.fail_saves.load(Ordering::Relaxed) {
+            return Err(FsError::Io(io::Error::other(
+                "saving is switched off for a test",
+            )));
+        }
         let vault = self.lock_vault();
         let apply = self.apply_saves.load(Ordering::Relaxed);
         let result = draft.commit(vault.key(), &vault.root, &inner.node.path, apply);
@@ -725,6 +750,7 @@ impl VaultFs {
         }
         inner.draft = None;
         inner.reader = None;
+        inner.unsaved = None;
         inner.node.size = saved.size;
         inner.node.modified = saved.modified;
         Ok(())
@@ -757,6 +783,44 @@ impl VaultFs {
         for state in states {
             self.save_quietly(&state);
         }
+    }
+
+    /// Names of the files whose changes couldn't be saved when they were
+    /// closed and are still kept unsaved.
+    pub fn unsaved_files(&self) -> Vec<String> {
+        let tree = self.lock_tree();
+        let mut out: Vec<String> = tree
+            .open
+            .values()
+            .filter_map(|s| {
+                let inner = s.lock();
+                inner.unsaved.as_ref().map(|_| inner.node.name.clone())
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Saves every open file's changes as the drive closes, including
+    /// changes kept after a failed save, and reports the ones that can't
+    /// be (they're lost with the drive). Returns how many couldn't be.
+    pub fn save_before_closing(&self) -> usize {
+        let states: Vec<Arc<FileState>> = self.lock_tree().open.values().cloned().collect();
+        let mut lost = 0;
+        for state in states {
+            let mut inner = state.lock();
+            if inner.deleted || inner.draft.is_none() {
+                continue;
+            }
+            if let Err(e) = self.save(&mut inner) {
+                lost += 1;
+                (self.report)(&format!(
+                    "changes to {:?} couldn't be saved before the vault closed: {e}",
+                    inner.node.name
+                ));
+            }
+        }
+        lost
     }
 
     /// Reads plain bytes at `offset`; fewer than asked only at the end.
@@ -953,6 +1017,11 @@ impl VaultFs {
         let new_parent_id = new_parent.dir.expect("a folder");
         let mut inner = state.lock();
         inner.live()?;
+        // Changes the program thinks are saved must be, before the file
+        // moves (it may be about to replace the file it was copied from).
+        if inner.unsaved.is_some() {
+            self.save(&mut inner)?;
+        }
         let node = inner.node.clone();
         if node.name.is_empty() {
             return Err(FsError::Denied);

@@ -619,6 +619,6 @@ impl Drop for Mount {
         // then save whatever programs left unsaved.
         self.host.unmount();
         self.host.stop();
-        self.fs.flush_all();
+        self.fs.save_before_closing();
     }
 }
