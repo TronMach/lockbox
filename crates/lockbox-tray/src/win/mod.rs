@@ -656,7 +656,7 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
     PROMPTER.with(|p| *p.borrow_mut() = Some(prompter));
 
     add_icon(hwnd);
-    register_hotkey(hwnd);
+    let hotkey = register_hotkey(hwnd);
     // SAFETY: our live window.
     unsafe {
         let session = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
@@ -664,6 +664,7 @@ pub fn run(options: Options, ready: impl FnOnce(Handle)) -> Result<()> {
         SetTimer(hwnd, TIMER_ID, TIMER_MS, None);
     }
     carry_out(hwnd, notices);
+    carry_out(hwnd, hotkey);
     // USB drives already in: find vaults on them, or under a new letter.
     let removable: Vec<PathBuf> = volume::connected_roots()
         .into_iter()
@@ -943,15 +944,7 @@ unsafe extern "system" fn window_proc(
         WM_TIMER if wparam == TIMER_ID => {
             let idle = idle_time();
             let actions = with_state(|s| {
-                let mut actions = Vec::new();
-                if let Err(e) = s.app.refresh(&s.probe) {
-                    // Shown once per change of problem would be nicer;
-                    // the list file is rarely unreadable.
-                    actions.push(Action::Notify {
-                        title: "Lockbox's list of vaults".into(),
-                        text: format!("{e:#}"),
-                    });
-                }
+                let mut actions = s.app.refresh_and_say(&s.probe);
                 actions.extend(s.app.take_lost());
                 actions.extend(s.app.idle_tick(idle));
                 if s.updates.is_some() && Instant::now() >= s.next_check {
@@ -1183,6 +1176,11 @@ fn ask_waiting(hwnd: HWND) {
         };
         // No borrows are held here: the question runs its own message loop.
         let actions = match ask {
+            Action::AskPassword { vaults, .. }
+                if !with_state(|s| s.app.still_asking(&vaults)).unwrap_or(false) =>
+            {
+                Vec::new()
+            }
             Action::AskPassword {
                 vaults,
                 title,
@@ -1410,9 +1408,9 @@ fn notify(hwnd: HWND, title: &str, text: &str) {
     unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
-fn register_hotkey(hwnd: HWND) {
+fn register_hotkey(hwnd: HWND) -> Vec<Action> {
     let Some(key) = with_state(|s| s.app.settings.hotkey).flatten() else {
-        return;
+        return Vec::new();
     };
     // SAFETY: our live window.
     let ok = unsafe { RegisterHotKey(hwnd, HOTKEY_ID, key.modifiers(), key.virtual_key()) } != 0;
@@ -1420,8 +1418,9 @@ fn register_hotkey(hwnd: HWND) {
         s.hotkey = ok;
         s.app.set_hotkey_problem(
             (!ok).then(|| format!("{key} is taken by another program; set another in tray.txt")),
-        );
-    });
+        )
+    })
+    .unwrap_or_default()
 }
 
 /// Publishes what the tray shows (for tests) and refreshes the tooltip.
