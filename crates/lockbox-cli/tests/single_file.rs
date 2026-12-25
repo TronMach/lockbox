@@ -212,3 +212,31 @@ fn a_file_lock_or_unlock_stopped_at_any_step_loses_nothing() {
         n += 1;
     }
 }
+
+/// The one file is gone from its vault (deleted by something else): `verify`
+/// says so, and extract doesn't claim to have unlocked it.
+#[test]
+fn a_file_missing_from_its_vault_is_reported() {
+    let env = Env::new();
+    let file = env.path("report.pdf");
+    fs::write(&file, b"contents").unwrap();
+    ok(&env.lock(&file, "key.txt"));
+    let vault = env.path("report.pdf.lockbox");
+    let mut stack = vec![vault.join("d")];
+    while let Some(dir) = stack.pop() {
+        for item in fs::read_dir(dir).unwrap() {
+            let path = item.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                fs::remove_file(path).unwrap();
+            }
+        }
+    }
+    let v = vault.to_str().unwrap();
+    let msg = failed(&env.run(&["verify", v], &format!("{PASSWORD}\n")));
+    assert!(msg.contains("missing"), "{msg}");
+    let msg = failed(&env.run(&["unlock", "--extract", v], &format!("{PASSWORD}\n")));
+    assert!(msg.contains("missing"), "{msg}");
+    assert!(vault.join("vault.lockbox").exists());
+}

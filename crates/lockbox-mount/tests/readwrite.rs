@@ -282,6 +282,26 @@ fn an_open_file_can_be_renamed_while_it_has_changes() {
 }
 
 #[test]
+fn changes_survive_their_first_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let (fs, reports) = common::open(&tv.root);
+    let folder = fs.create("downloads", Kind::Folder).unwrap();
+    let state = fs.create("downloads/x.bin", Kind::File).unwrap();
+    fs.write(&state, Some(0), b"one ", false).unwrap();
+    // Moved while it's still being written, then its old folder goes.
+    fs.rename(&state, "x.bin", false).unwrap();
+    fs.delete(&folder).unwrap();
+    fs.close(&folder);
+    fs.write(&state, None, b"two", false).unwrap();
+    fs.close(&state);
+    drop(fs);
+    assert!(reports.lock().unwrap().is_empty(), "{reports:?}");
+    let (files, _) = contents(&tv.root);
+    assert_eq!(files["x.bin"], b"one two");
+}
+
+#[test]
 fn deletes_remove_files_and_empty_folders() {
     let dir = tempfile::tempdir().unwrap();
     let tv = common::build(dir.path());
@@ -318,6 +338,33 @@ fn deletes_remove_files_and_empty_folders() {
     assert_eq!(files["hello.txt"], b"second life");
     assert!(!files.contains_key("sub/deeper/odd.bin"));
     assert_eq!(folders, vec!["sub".to_string()]);
+}
+
+#[test]
+fn a_folder_with_a_damaged_file_isnt_deleted_as_empty() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let (fs, _) = common::open(&tv.root);
+    let state = fs.create("box", Kind::Folder).unwrap();
+    fs.close(&state);
+    let rel = format!("box/{}", common::long_name());
+    write_file(&fs, &rel, b"precious");
+    let stored = common::stored_path(&fs, &rel);
+    drop(fs);
+    // Its long name is lost, so it can't be shown, but its contents are fine.
+    let side = lockbox_vault::fsutil::with_suffix(&stored, ".name");
+    let name = fs::read(&side).unwrap();
+    fs::remove_file(&side).unwrap();
+    let (fs, reports) = common::open(&tv.root);
+    let state = fs.open_handle("box").unwrap();
+    assert!(matches!(fs.can_delete(&state), Err(FsError::NotEmpty)));
+    assert!(matches!(fs.delete(&state), Err(FsError::NotEmpty)));
+    fs.close(&state);
+    drop(fs);
+    assert!(!reports.lock().unwrap().is_empty());
+    fs::write(&side, name).unwrap();
+    let (fs, _) = common::open(&tv.root);
+    assert_eq!(read_file(&fs, &rel), b"precious");
 }
 
 #[test]
@@ -606,6 +653,30 @@ fn stray_temporary_files_are_removed_and_nothing_else() {
 }
 
 #[test]
+fn a_whole_draft_whose_file_is_gone_is_put_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let (fs, _) = common::open(&tv.root);
+    let big = common::stored_path(&fs, "big.bin");
+    let hello = common::stored_path(&fs, "hello.txt");
+    drop(fs);
+    // A USB drive pulled out between the two steps FAT makes of a rename
+    // over an existing file: the old one is gone, the new one isn't named.
+    let draft = |p| lockbox_vault::fsutil::with_suffix(p, ".0123456789abcdef.tmp");
+    fs::rename(&big, draft(&big)).unwrap();
+    // A draft that isn't whole is still thrown away.
+    let half = fs::read(&hello).unwrap();
+    fs::remove_file(&hello).unwrap();
+    fs::write(draft(&hello), &half[..half.len() - 1]).unwrap();
+    let (fs, reports) = common::open(&tv.root);
+    assert_eq!(fs.remove_stray_temporary_files(), 1);
+    assert_eq!(reports.lock().unwrap().len(), 1);
+    assert_eq!(read_file(&fs, "big.bin"), tv.files["big.bin"]);
+    assert!(matches!(fs.lookup("hello.txt"), Err(FsError::NotFound)));
+    assert!(leftovers(&tv.root).is_empty());
+}
+
+#[test]
 fn saving_a_file_of_many_chunks_keeps_every_byte() {
     // Saving re-encrypts in rounds of 64 chunks on several threads; a file
     // of 3 rounds with changes, a cut and a gap in different rounds checks
@@ -737,4 +808,82 @@ fn changes_still_unsaved_when_the_vault_closes_are_reported() {
     drop(fs);
     let (files, _) = contents(&tv.root);
     assert_eq!(files["doc.txt"], b"second version");
+}
+
+#[test]
+fn changes_survive_a_full_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    // Small files (whole copies) and one saved in place.
+    let old = noise(3 * CHUNK + 5, 50);
+    let (fs, reports) = common::open(&tv.root);
+    fs.set_updatable_from(2 * CHUNK as u64);
+    write_file(&fs, "short.txt", b"the old text");
+    write_file(&fs, "in place.bin", &old);
+
+    // An editor empties the file and writes the new text. The disk is full
+    // when the text is saved at the close.
+    let short = fs.open_handle("short.txt").unwrap();
+    fs.set_size(&short, 0).unwrap();
+    fs.write(&short, Some(0), b"the new text!", false).unwrap();
+    let big = fs.open_handle("in place.bin").unwrap();
+    fs.write(&big, Some(CHUNK as u64), b"changed", false)
+        .unwrap();
+    fs.fail_writes(true);
+    // The next chunk can't be started: that write fails, and the first
+    // stays. A write past the end that fails doesn't make the file longer.
+    assert!(fs.write(&big, Some(5), b"never", false).is_err());
+    let end = old.len() as u64;
+    assert!(fs.write(&big, None, &noise(CHUNK, 51), false).is_err());
+    assert_eq!(big.node().size, end);
+    // A cut that fails leaves the file as it was.
+    fs.fail_writes(false);
+    fs.write(&big, Some(3 * CHUNK as u64), b"tail", false)
+        .unwrap();
+    fs.write(&big, Some(CHUNK as u64 + 7), b" twice", false)
+        .unwrap();
+    fs.fail_writes(true);
+    assert!(fs.set_size(&big, end - 1).is_err());
+    let mut want = old.clone();
+    want[CHUNK..CHUNK + 13].copy_from_slice(b"changed twice");
+    want[3 * CHUNK..3 * CHUNK + 4].copy_from_slice(b"tail");
+    assert_eq!(read_handle(&fs, &big), want);
+
+    for state in [&short, &big] {
+        fs.save_quietly(state);
+        fs.close(state);
+    }
+    assert_eq!(fs.unsaved_files(), vec!["in place.bin", "short.txt"]);
+    // Kept, as the message says: a new handle reads the changes.
+    assert_eq!(read_file(&fs, "short.txt"), b"the new text!");
+    assert_eq!(read_file(&fs, "in place.bin"), want);
+    // Room again: they're saved when the vault is locked.
+    fs.fail_writes(false);
+    assert_eq!(fs.save_before_closing(), 0);
+    drop(fs);
+    assert!(!reports.lock().unwrap().is_empty());
+    let (files, _) = contents(&tv.root);
+    assert_eq!(files["short.txt"], b"the new text!");
+    assert_eq!(files["in place.bin"], want);
+}
+
+#[test]
+fn a_failed_write_past_the_end_leaves_nothing_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let (fs, _) = common::open(&tv.root);
+    let f = fs.create("log.txt", Kind::File).unwrap();
+    fs.write(&f, Some(0), b"start", false).unwrap();
+    // The first chunk goes to disk, the second doesn't fit.
+    fs.fail_writes_after(Some(1));
+    assert!(fs.write(&f, None, &[7; 3 * CHUNK], false).is_err());
+    fs.fail_writes(false);
+    // The program makes the file longer instead: zeros, not those bytes.
+    fs.set_size(&f, 100).unwrap();
+    let mut want = b"start".to_vec();
+    want.resize(100, 0);
+    assert_eq!(read_handle(&fs, &f), want);
+    fs.close(&f);
+    drop(fs);
+    assert_eq!(contents(&tv.root).0["log.txt"], want);
 }

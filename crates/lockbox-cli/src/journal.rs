@@ -17,6 +17,7 @@
 //!   the original may be deleted. For an unlock, the plain copy was
 //!   verified and is in place, so the vault's copy may be deleted.
 //! - `cleanup`: every file of an unlock is out; the vault is being deleted.
+//!   Or every file of a folder's lock is in; the folder is being deleted.
 
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
@@ -81,7 +82,8 @@ pub enum Operation {
 pub struct State {
     pub operation: Option<Operation>,
     pub done: HashSet<String>,
-    /// The unlock has finished and the vault is being deleted.
+    /// The unlock has finished and the vault is being deleted, or every file
+    /// is locked and the plain folder is being deleted.
     pub cleanup: bool,
 }
 
@@ -120,6 +122,12 @@ fn parse(key: &VaultKey, bytes: &[u8]) -> Result<(Vec<Record>, usize)> {
     let mut pos = 0;
     while bytes.len() - pos >= 4 {
         let len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().expect("4 bytes")) as usize;
+        // No record is empty: this is space a power cut left at the end of
+        // the file before the record's bytes reached the disk, which reads
+        // as zeros.
+        if len == 0 {
+            break;
+        }
         let end = pos + 4 + len;
         if len > MAX_RECORD + 1024 {
             bail!("the vault's journal is damaged");
@@ -259,6 +267,31 @@ mod tests {
             Some(Operation::Extract(PathBuf::from("/a/b")))
         );
         assert!(state.done.is_empty());
+    }
+
+    /// After a power cut a file can have its new length but not its new
+    /// bytes: the last record then reads as zeros.
+    #[test]
+    fn a_tail_of_zeros_is_dropped() {
+        for zeros in [1, 4, 5, 90] {
+            let dir = tempfile::tempdir().unwrap();
+            let key = VaultKey::generate().unwrap();
+            let mut j = Journal::open(dir.path(), &key).unwrap();
+            j.append(Record::Lock(PathBuf::from("/a"))).unwrap();
+            j.append(Record::File("f".into())).unwrap();
+            drop(j);
+            let path = dir.path().join(JOURNAL_FILE);
+            let mut bytes = std::fs::read(&path).unwrap();
+            let whole = bytes.len() as u64;
+            bytes.resize(bytes.len() + zeros, 0);
+            std::fs::write(&path, &bytes).unwrap();
+
+            let state = read(dir.path(), &key).unwrap().unwrap();
+            assert!(state.done.contains("f"), "{zeros} zeros");
+            let j = Journal::open(dir.path(), &key).unwrap();
+            assert!(j.state.done.contains("f"), "{zeros} zeros");
+            assert_eq!(std::fs::metadata(&path).unwrap().len(), whole);
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ use zeroize::Zeroizing;
 
 use crate::opener::OpenError;
 use crate::settings::{IDLE_CHOICES, TraySettings};
-use crate::update::{Release, UpdateState, Version};
+use crate::update::{self, Release, UpdateState, Version};
 
 /// A vault's state as the tray sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +48,10 @@ pub struct VaultView {
     in_batch: bool,
     /// Being locked because Windows asked to remove its drive.
     for_removal: bool,
+    /// Where it opened, kept while it's locking.
+    place: Option<String>,
+    /// Asked to lock, but it was still saving when the wait ran out.
+    late: bool,
 }
 
 /// What the Windows layer should do.
@@ -310,6 +314,8 @@ pub struct App {
     vaults: Vec<VaultView>,
     idle: IdleWatch,
     quitting: bool,
+    /// Why the vault list can't be read, if it can't (shown in the menu).
+    list_problem: Option<String>,
     /// Why the shortcut isn't working, if it isn't (shown in the menu).
     pub hotkey_problem: Option<String>,
     /// Whether the tray starts when the user signs in; `None` hides the
@@ -323,6 +329,8 @@ pub struct App {
     pub update: UpdateState,
     /// The check under way was started by the timer, not the menu.
     check_automatic: bool,
+    /// The downloaded update a check under way is looking at again.
+    waiting: Option<Release>,
     /// Install the update as soon as it has downloaded ("Update now").
     install_when_downloaded: bool,
     /// Locking every vault in order to install the update.
@@ -330,6 +338,8 @@ pub struct App {
     /// Vaults that vanished while open (their drive was pulled out), for
     /// [`App::take_lost`].
     lost: Vec<String>,
+    /// Vaults that locked after the wait for them ran out, likewise.
+    locked_late: Vec<String>,
 }
 
 impl App {
@@ -355,19 +365,20 @@ impl App {
             vaults: Vec::new(),
             idle: IdleWatch::default(),
             quitting: false,
+            list_problem: None,
             hotkey_problem: None,
             start_at_sign_in: None,
             version: Version::this(),
             updates: false,
             update: UpdateState::NotChecked,
             check_automatic: false,
+            waiting: None,
             install_when_downloaded: false,
             installing: false,
             lost: Vec::new(),
+            locked_late: Vec::new(),
         };
-        if let Err(e) = app.refresh(probe) {
-            notices.push(notice("Lockbox's list of vaults", format!("{e:#}")));
-        }
+        notices.extend(app.refresh_and_say(probe));
         (app, notices)
     }
 
@@ -380,6 +391,20 @@ impl App {
         self.vaults
             .iter()
             .position(|v| lockbox_vault::fsutil::same_path(&v.entry.path, vault))
+    }
+
+    /// [`App::refresh`], with a notice the first time the list can't be
+    /// read (the timer calls this every few seconds).
+    pub fn refresh_and_say(&mut self, probe: &dyn Probe) -> Vec<Action> {
+        let problem = self.refresh(probe).err().map(|e| format!("{e:#}"));
+        if problem == self.list_problem {
+            return vec![];
+        }
+        self.list_problem = problem.clone();
+        problem
+            .map(|p| notice("Lockbox can't read its list of vaults", p))
+            .into_iter()
+            .collect()
     }
 
     /// Re-reads the vault list (the command line may have changed it) and
@@ -396,6 +421,8 @@ impl App {
                 close_when_open: false,
                 in_batch: false,
                 for_removal: false,
+                place: None,
+                late: false,
             });
             view.entry = entry;
             view.state = match view.state {
@@ -412,6 +439,9 @@ impl App {
                             _ => VaultState::Open(None),
                         }
                     } else {
+                        if std::mem::take(&mut view.late) {
+                            self.locked_late.push(view.entry.display_name());
+                        }
                         VaultState::Locked
                     }
                 }
@@ -450,10 +480,15 @@ impl App {
     /// The menu, as it should look now.
     pub fn menu(&self) -> Vec<MenuItem> {
         let mut items = Vec::new();
-        if self.vaults.is_empty() {
+        let nothing = match &self.list_problem {
+            Some(_) => Some("Can't read the list of vaults (the vaults are still there)"),
+            None if self.vaults.is_empty() => Some("No vaults yet: lock a folder, or add a vault"),
+            None => None,
+        };
+        if let Some(label) = nothing {
             items.push(MenuItem::Item {
                 id: 0,
-                label: "No vaults yet: lock a folder, or add a vault".to_string(),
+                label: label.to_string(),
                 enabled: false,
                 checked: false,
                 default: false,
@@ -661,11 +696,28 @@ impl App {
         items
     }
 
+    fn updating_now() -> Action {
+        notice(
+            "Lockbox is updating",
+            "Nothing was unlocked. Unlock it again once Lockbox is back, in about a minute.",
+        )
+    }
+
+    /// Whether a password window for `vaults` still makes sense when its
+    /// turn comes: "Unlock" chosen twice asks twice, and the first answer
+    /// may already be opening them.
+    pub fn still_asking(&self, vaults: &[PathBuf]) -> bool {
+        vaults.iter().any(|path| {
+            self.index(path)
+                .is_some_and(|i| self.vaults[i].state == VaultState::Locked)
+        })
+    }
+
     /// A menu choice.
     pub fn command(&mut self, cmd: Command) -> Vec<Action> {
         let valid = |i: usize| i < self.vaults.len();
         if self.installing && matches!(cmd, Command::Unlock(_) | Command::UnlockAll) {
-            return vec![];
+            return vec![Self::updating_now()];
         }
         match cmd {
             Command::Unlock(i) if valid(i) && self.vaults[i].state == VaultState::Locked => {
@@ -716,17 +768,14 @@ impl App {
             Command::LockAll => self.lock_all(Trigger::Menu),
             Command::AddVault => vec![Action::AskVaultPath { problem: None }],
             Command::ToggleScreenLock => {
-                self.settings.lock_on_screen_lock = !self.settings.lock_on_screen_lock;
-                self.save_settings()
+                let on = !self.settings.lock_on_screen_lock;
+                self.change_settings(|s| s.lock_on_screen_lock = on)
             }
             Command::ToggleSleep => {
-                self.settings.lock_on_sleep = !self.settings.lock_on_sleep;
-                self.save_settings()
+                let on = !self.settings.lock_on_sleep;
+                self.change_settings(|s| s.lock_on_sleep = on)
             }
-            Command::SetIdle(m) => {
-                self.settings.idle_minutes = m;
-                self.save_settings()
-            }
+            Command::SetIdle(m) => self.change_settings(|s| s.idle_minutes = m),
             Command::ToggleStartAtSignIn => match self.start_at_sign_in {
                 Some(on) => vec![Action::SetStartAtSignIn(!on)],
                 None => vec![],
@@ -742,8 +791,8 @@ impl App {
                 _ => vec![],
             },
             Command::ToggleUpdateAutomatically => {
-                self.settings.update_automatically = !self.settings.update_automatically;
-                self.save_settings()
+                let on = !self.settings.update_automatically;
+                self.change_settings(|s| s.update_automatically = on)
             }
             Command::Exit => {
                 self.quitting = true;
@@ -762,6 +811,11 @@ impl App {
         }
         match self.update {
             UpdateState::NotChecked | UpdateState::UpToDate | UpdateState::Failed(_) => {}
+            // A downloaded update may wait days for the vaults to lock:
+            // look again in case it was withdrawn or a newer one is out.
+            UpdateState::Ready(ref r) if automatic && !self.installing => {
+                self.waiting = Some(r.clone());
+            }
             // A manual check after a newer one was found checks again (a
             // still newer one may be out); otherwise one thing at a time.
             UpdateState::Available(_) if !automatic => {}
@@ -778,7 +832,30 @@ impl App {
             return vec![];
         }
         let manual = !self.check_automatic;
+        if let Some(r) = self.waiting.take()
+            && result.as_ref().map_or(true, |latest| *latest == r)
+        {
+            // Still the newest, or no answer: go on waiting to install it.
+            self.update = UpdateState::Ready(r);
+            return vec![];
+        }
         match result {
+            // Its setup already ran and this is still the old version.
+            // Trying again by itself would download it and restart the
+            // tray over and over, so wait for Update now.
+            Ok(r)
+                if !manual
+                    && r.version > self.version
+                    && self.settings.update_automatically
+                    && update::tried(&self.config_dir) == Some(r.version) =>
+            {
+                let text = format!(
+                    "Lockbox {} didn't install. Choose Update now on the menu to try again.",
+                    r.version
+                );
+                self.update = UpdateState::Available(r);
+                vec![notice("Lockbox didn't update", text)]
+            }
             Ok(r) if r.version > self.version => {
                 if self.settings.update_automatically {
                     self.update = UpdateState::Downloading(r.clone());
@@ -891,6 +968,7 @@ impl App {
         match &self.update {
             UpdateState::Installing(r) if self.installing && !self.any_open() => {
                 self.installing = false;
+                update::note_tried(&self.config_dir, r.version);
                 vec![Action::InstallUpdate(r.clone())]
             }
             _ => vec![],
@@ -904,9 +982,23 @@ impl App {
         vec![notice("Lockbox didn't update", problem)]
     }
 
-    fn save_settings(&mut self) -> Vec<Action> {
-        match self.settings.save_to(&self.config_dir) {
-            Ok(()) => vec![],
+    /// Makes one change to the settings and to their file, keeping whatever
+    /// else the file says now (it may have been edited since the start). A
+    /// file that can't be read is left alone.
+    fn change_settings(&mut self, change: impl Fn(&mut TraySettings)) -> Vec<Action> {
+        change(&mut self.settings);
+        let saved = TraySettings::load_from(&self.config_dir).and_then(|(mut file, _)| {
+            change(&mut file);
+            file.save_to(&self.config_dir)?;
+            Ok(file)
+        });
+        match saved {
+            Ok(file) => {
+                // The shortcut in use stays until the next start.
+                let hotkey = self.settings.hotkey;
+                self.settings = TraySettings { hotkey, ..file };
+                vec![]
+            }
             Err(e) => vec![notice("Couldn't save the settings", format!("{e:#}"))],
         }
     }
@@ -945,7 +1037,7 @@ impl App {
         password: Zeroizing<String>,
     ) -> Vec<Action> {
         if self.installing {
-            return vec![];
+            return vec![Self::updating_now()];
         }
         let password = Arc::new(password);
         let batch = vaults.len() > 1;
@@ -981,6 +1073,7 @@ impl App {
         match result {
             Ok(at) => {
                 v.state = VaultState::Open(Some(at.clone()));
+                v.late = false;
                 if std::mem::take(&mut v.close_when_open) || self.quitting || self.installing {
                     return self.lock_one(i);
                 }
@@ -1032,6 +1125,7 @@ impl App {
             match result {
                 Ok(()) => {
                     v.state = VaultState::Locked;
+                    v.late = false;
                     if std::mem::take(&mut v.for_removal) {
                         actions.push(notice(
                             &format!("{} is locked", v.entry.display_name()),
@@ -1041,8 +1135,10 @@ impl App {
                 }
                 Err(e) => {
                     v.for_removal = false;
-                    // Still open (the close timed out); show it as open.
-                    v.state = VaultState::Open(None);
+                    // Still open (the close timed out); show it as open. It
+                    // closes by itself once it has saved everything.
+                    v.state = VaultState::Open(v.place.take());
+                    v.late = true;
                     actions.push(notice(
                         &format!("{} didn't lock", v.entry.display_name()),
                         e,
@@ -1078,8 +1174,9 @@ impl App {
 
     fn lock_one(&mut self, i: usize) -> Vec<Action> {
         let v = &mut self.vaults[i];
-        match v.state {
-            VaultState::Open(_) => {
+        match &mut v.state {
+            VaultState::Open(at) => {
+                v.place = at.take();
                 v.state = VaultState::Closing;
                 vec![Action::Close {
                     vault: v.entry.path.clone(),
@@ -1142,8 +1239,17 @@ impl App {
 
     /// A notice for each vault that vanished while it was open since the
     /// last call: its drive was pulled out without being ejected. The
-    /// vault's own process closes it (`lockbox_mount::mount_and_wait`).
+    /// vault's own process closes it (`lockbox_mount::mount_and_wait`). And
+    /// one for each vault that has locked after the tray said it hadn't.
     pub fn take_lost(&mut self) -> Vec<Action> {
+        let late = std::mem::take(&mut self.locked_late)
+            .into_iter()
+            .map(|name| {
+                notice(
+                    &format!("{name} is locked"),
+                    "It has finished saving its files.",
+                )
+            });
         std::mem::take(&mut self.lost)
             .into_iter()
             .map(|name| {
@@ -1156,6 +1262,7 @@ impl App {
                     ),
                 )
             })
+            .chain(late)
             .collect()
     }
 
@@ -1360,9 +1467,19 @@ impl App {
         }
     }
 
-    /// The settings changed the shortcut, or registering it failed.
-    pub fn set_hotkey_problem(&mut self, problem: Option<String>) {
+    /// Registering the shortcut worked (`None`), or why it didn't: a notice
+    /// says so, or someone could press it and walk away from open vaults.
+    pub fn set_hotkey_problem(&mut self, problem: Option<String>) -> Vec<Action> {
         self.hotkey_problem = problem;
+        self.hotkey_problem
+            .iter()
+            .map(|p| {
+                notice(
+                    "The Lock all shortcut doesn't work",
+                    format!("{p}. Until then, lock your vaults from Lockbox's menu."),
+                )
+            })
+            .collect()
     }
 }
 
@@ -1746,7 +1863,35 @@ mod tests {
             matches!(&actions[..], [Action::Notify { .. }]),
             "{actions:?}"
         );
-        assert_eq!(app.vaults()[0].state, VaultState::Open(None));
+        assert_eq!(app.vaults()[0].state, VaultState::Open(Some("V:\\".into())));
+    }
+
+    #[test]
+    fn a_vault_that_locks_late_keeps_its_place_and_says_when_its_done() {
+        let s = setup();
+        let mut app = app(&s);
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        s.probe.mounted.borrow_mut().insert(s.a.clone());
+        app.lock_all(Trigger::Menu);
+        let n = notices(&app.close_finished(&s.a, Err("still saving".into())));
+        assert_eq!(n, ["Taxes didn't lock"]);
+        // Its files can still be shown.
+        assert_eq!(app.vaults()[0].state, VaultState::Open(Some("V:\\".into())));
+        assert!(matches!(
+            &app.command(Command::Show(0))[..],
+            [Action::ShowFolder(at)] if at == "V:\\"
+        ));
+        app.refresh(&s.probe).unwrap();
+        assert!(app.take_lost().is_empty());
+
+        // It was asked to close and does, once it has saved everything.
+        s.probe.mounted.borrow_mut().clear();
+        app.refresh(&s.probe).unwrap();
+        assert_eq!(app.vaults()[0].state, VaultState::Locked);
+        assert_eq!(notices(&app.take_lost()), ["Taxes is locked"]);
+        app.refresh(&s.probe).unwrap();
+        assert!(app.take_lost().is_empty());
     }
 
     #[test]
@@ -1850,6 +1995,30 @@ mod tests {
     }
 
     #[test]
+    fn a_menu_choice_keeps_what_was_edited_in_the_settings_file() {
+        let s = setup();
+        let mut app = app(&s);
+        let file = s.dir.path().join(crate::settings::FILE_NAME);
+        // As the menu suggests when the shortcut is taken.
+        fs::write(&file, "hotkey=Ctrl+Shift+F12\nlock_on_sleep=no\n").unwrap();
+        assert!(app.command(Command::SetIdle(5)).is_empty());
+        assert!(app.command(Command::ToggleScreenLock).is_empty());
+        let saved = TraySettings::load_from(s.dir.path()).unwrap().0;
+        assert_eq!(saved.idle_minutes, 5);
+        assert!(!saved.lock_on_screen_lock);
+        assert!(!saved.lock_on_sleep);
+        assert_eq!(saved.hotkey.unwrap().to_string(), "Ctrl+Shift+F12");
+        // The shortcut registered at the start is still the one that works.
+        assert_eq!(app.settings.hotkey, Some(crate::hotkey::Hotkey::DEFAULT));
+
+        // A file that can't be read isn't replaced with the defaults.
+        fs::write(&file, b"hotkey=off\n\xff\n").unwrap();
+        assert_eq!(app.command(Command::SetIdle(15)).len(), 1);
+        assert_eq!(fs::read(&file).unwrap(), b"hotkey=off\n\xff\n");
+        assert_eq!(app.settings.idle_minutes, 15);
+    }
+
+    #[test]
     fn adding_a_vault_checks_it_is_one() {
         let s = setup();
         let mut app = app(&s);
@@ -1859,6 +2028,26 @@ mod tests {
             "{actions:?}"
         );
         assert!(app.add_vault("  ", &s.probe).is_empty());
+    }
+
+    #[test]
+    fn a_vault_list_that_cant_be_read_is_said_once() {
+        let s = setup();
+        let good = fs::read(s.dir.path().join("vaults.txt")).unwrap();
+        fs::write(s.dir.path().join("vaults.txt"), "[vault]\npath").unwrap();
+        let (mut app, n) = App::load(s.dir.path(), &s.probe);
+        assert_eq!(notices(&n), ["Lockbox can't read its list of vaults"]);
+        // The menu doesn't say there are no vaults.
+        let first = labels(&app.menu()).remove(0);
+        assert!(first.starts_with("Can't read"), "{first}");
+        // The timer doesn't repeat it every few seconds.
+        assert!(app.refresh_and_say(&s.probe).is_empty());
+
+        fs::write(s.dir.path().join("vaults.txt"), good).unwrap();
+        assert!(app.refresh_and_say(&s.probe).is_empty());
+        assert_eq!(app.vaults().len(), 2);
+        let first = labels(&app.menu()).remove(0);
+        assert!(!first.starts_with("Can't read"), "{first}");
     }
 
     #[test]
@@ -1969,6 +2158,16 @@ mod tests {
             "{actions:?}"
         );
         assert_eq!(VaultList::load_from(s.dir.path()).unwrap().entries.len(), 3);
+    }
+
+    #[test]
+    fn a_shortcut_that_doesnt_work_is_said_not_only_in_the_menu() {
+        let s = setup();
+        let mut app = app(&s);
+        assert!(app.set_hotkey_problem(None).is_empty());
+        let actions = app.set_hotkey_problem(Some("Ctrl+Alt+L is taken".into()));
+        assert_eq!(notices(&actions), ["The Lock all shortcut doesn't work"]);
+        assert!(labels(&app.menu()).contains(&"Lock all".to_string()));
     }
 
     #[test]
@@ -2119,8 +2318,10 @@ mod tests {
         assert_eq!(notices(&actions), ["Updating Lockbox"]);
         assert!(matches!(app.update, UpdateState::Installing(_)));
         // No unlocking while it updates.
-        assert!(app.command(Command::UnlockAll).is_empty());
-        assert!(app.command(Command::Unlock(0)).is_empty());
+        let actions = app.command(Command::UnlockAll);
+        assert_eq!(notices(&actions), ["Lockbox is updating"]);
+        let actions = app.command(Command::Unlock(0));
+        assert_eq!(notices(&actions), ["Lockbox is updating"]);
 
         // The first vault locks; the second finishes opening, so it locks too.
         assert!(app.close_finished(&s.a, Ok(())).is_empty());
@@ -2162,6 +2363,36 @@ mod tests {
         let actions = app.install_failed("not there".into());
         assert_eq!(notices(&actions), ["Lockbox didn't update"]);
         assert!(matches!(app.update, UpdateState::Failed(_)));
+    }
+
+    #[test]
+    fn unlocking_during_an_update_says_why_nothing_opens() {
+        let s = setup();
+        let mut app = updating_app(&s, false);
+        app.command(Command::CheckForUpdates);
+        app.update_checked(Ok(release("0.3.0")));
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        open_ok(&mut app, &s.a, "V:\\");
+        // A password window for the other vault is up.
+        app.command(Command::Unlock(1));
+        app.command(Command::UpdateNow);
+        app.update_downloaded(Ok(()));
+        let typed = app.password_entered(std::slice::from_ref(&s.b), pw("pw"));
+        assert_eq!(notices(&typed), ["Lockbox is updating"]);
+        let clicked = app.command(Command::Unlock(1));
+        assert_eq!(notices(&clicked), ["Lockbox is updating"]);
+    }
+
+    #[test]
+    fn unlock_chosen_twice_asks_once() {
+        let s = setup();
+        let mut app = app(&s);
+        // Both questions were put in line; the first is answered.
+        assert!(app.still_asking(std::slice::from_ref(&s.a)));
+        app.password_entered(std::slice::from_ref(&s.a), pw("pw"));
+        assert!(!app.still_asking(std::slice::from_ref(&s.a)));
+        // Unlock all still asks for the other one.
+        assert!(app.still_asking(&[s.a.clone(), s.b.clone()]));
     }
 
     #[test]
@@ -2214,6 +2445,66 @@ mod tests {
         app.check_for_updates(true);
         assert!(app.update_checked(Ok(release("0.2.1"))).is_empty());
         assert_eq!(app.update, UpdateState::Available(release("0.2.1")));
+    }
+
+    #[test]
+    fn an_update_that_didnt_install_isnt_tried_again_by_itself() {
+        let s = setup();
+        let check = |app: &mut App, v: &str| {
+            app.check_for_updates(true);
+            app.update_checked(Ok(release(v)))
+        };
+        let mut app = updating_app(&s, true);
+        check(&mut app, "0.2.1");
+        app.update_downloaded(Ok(()));
+        let actions = app.update_tick(false);
+        assert!(matches!(&actions[..], [Action::InstallUpdate(_)]));
+
+        // The setup stopped early and started the old version again.
+        let mut app = updating_app(&s, true);
+        let actions = check(&mut app, "0.2.1");
+        assert_eq!(notices(&actions), ["Lockbox didn't update"]);
+        assert_eq!(actions.len(), 1, "{actions:?}");
+        assert_eq!(app.update, UpdateState::Available(release("0.2.1")));
+        // Update now still tries it.
+        let actions = app.command(Command::UpdateNow);
+        assert!(matches!(&actions[..], [Action::DownloadUpdate(_)]));
+
+        // A later version is fetched by itself as usual.
+        let mut app = updating_app(&s, true);
+        let actions = check(&mut app, "0.2.2");
+        assert!(matches!(&actions[..], [Action::DownloadUpdate(_)]));
+    }
+
+    #[test]
+    fn a_waiting_update_is_checked_again() {
+        let s = setup();
+        let waiting = || {
+            let mut app = updating_app(&s, true);
+            app.update = UpdateState::Ready(release("0.2.1"));
+            let actions = app.check_for_updates(true);
+            assert!(matches!(&actions[..], [Action::CheckForUpdate]));
+            // Not installed while the answer is out.
+            assert!(app.update_tick(false).is_empty());
+            app
+        };
+        // Still the newest, or no answer: it stays ready.
+        for answer in [Ok(release("0.2.1")), Err("offline".to_string())] {
+            let mut app = waiting();
+            assert!(app.update_checked(answer).is_empty());
+            assert_eq!(app.update, UpdateState::Ready(release("0.2.1")));
+        }
+        // Withdrawn: not installed any more.
+        let mut app = waiting();
+        assert!(app.update_checked(Ok(release("0.2.0"))).is_empty());
+        assert_eq!(app.update, UpdateState::UpToDate);
+        assert!(app.update_tick(false).is_empty());
+        // Replaced by a newer one: that one is fetched instead.
+        let actions = waiting().update_checked(Ok(release("0.2.2")));
+        assert!(
+            matches!(&actions[..], [Action::DownloadUpdate(r)] if r == &release("0.2.2")),
+            "{actions:?}"
+        );
     }
 
     #[test]

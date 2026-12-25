@@ -456,8 +456,8 @@ pub fn request_close(vault_id: &[u8; 16], timeout: Duration) -> Result<bool> {
     while is_mounted(vault_id) {
         if start.elapsed() > timeout {
             bail!(
-                "asked the open vault to close, but it's still open after {} seconds; files \
-                 may be in use. Close them and try again",
+                "it's still saving files after {} seconds. It locks by itself once they're all \
+                 saved; keep the PC on and its drive connected until then",
                 timeout.as_secs()
             );
         }

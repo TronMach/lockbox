@@ -40,6 +40,8 @@ use crate::vault::{DIRS, HEADER_FILE, TMP_SUFFIX};
 pub const TABLES: &str = "t";
 const TABLE_SUFFIX: &str = ".lbt";
 const REDO_SUFFIX: &str = ".redo";
+/// Added to the name of a redo log whose file is gone (see [`recover`]).
+const ORPHAN_SUFFIX: &str = ".orphan";
 const REDO_MAGIC: &[u8; 8] = b"LBXREDO1";
 
 /// Files at least this big are made updatable when they're next saved.
@@ -285,6 +287,56 @@ fn entry_of(root: &Path, entry: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Where the file with this ID is: at `logged`, or, if it was renamed or
+/// moved since its save was committed, wherever its header is found.
+fn find_entry(root: &Path, logged: PathBuf, id: &FileId) -> PathBuf {
+    let has_id = |p: &PathBuf| read_file_header(p).is_ok_and(|h| h.updatable && h.file_id == *id);
+    if has_id(&logged) {
+        return logged;
+    }
+    let inside = |dir: PathBuf| fs::read_dir(dir).into_iter().flatten().flatten();
+    inside(root.join(DIRS))
+        .flat_map(|a| inside(a.path()))
+        .flat_map(|b| inside(b.path()))
+        .map(|item| item.path())
+        .find(has_id)
+        .unwrap_or(logged)
+}
+
+/// Whether the log at `redo` is whole but its file is nowhere in the vault:
+/// earlier versions of Lockbox left it when they deleted or replaced a file
+/// whose save wasn't finished. If any file can't be looked at, it might be
+/// that one, so the answer is no.
+fn has_no_file(root: &Path, key: &VaultKey, redo: &Path) -> bool {
+    let search = || -> Result<bool> {
+        let id = read_redo(key, &mut File::open(redo)?)?.table.file_id;
+        for a in fs::read_dir(root.join(DIRS))? {
+            for b in fs::read_dir(a?.path())? {
+                for item in fs::read_dir(b?.path())? {
+                    let mut start = Vec::new();
+                    File::open(item?.path())?
+                        .take(FILE_HEADER_LEN as u64)
+                        .read_to_end(&mut start)?;
+                    let header = <[u8; FILE_HEADER_LEN]>::try_from(start).ok();
+                    let header = header.and_then(|h| FileHeader::from_bytes(&h).ok());
+                    if header.is_some_and(|h| h.file_id == id) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    };
+    search().unwrap_or(false)
+}
+
+/// Removes an updatable file's table (see [`table_of_entry`]) and its
+/// unfinished save, if any, once the file itself is gone.
+pub fn remove_table(table: &Path) {
+    let _ = fs::remove_file(table.with_extension(&REDO_SUFFIX[1..]));
+    let _ = fs::remove_file(table);
+}
+
 /// Writes a committed save into its file: see the module comment. `entry`
 /// is where the file is now, if the caller knows (a file can be renamed
 /// after a save that didn't finish); otherwise the path in the log.
@@ -296,7 +348,7 @@ pub fn apply(root: &Path, key: &VaultKey, entry: Option<&Path>, redo_path: &Path
     let log = read_redo(key, &mut redo).with_context(|| format!("{}", redo_path.display()))?;
     let entry = match entry {
         Some(e) => e.to_path_buf(),
-        None => entry_of(root, &log.entry)?,
+        None => find_entry(root, entry_of(root, &log.entry)?, &log.table.file_id),
     };
     let mut file = OpenOptions::new()
         .read(true)
@@ -315,22 +367,27 @@ pub fn apply(root: &Path, key: &VaultKey, entry: Option<&Path>, redo_path: &Path
     let count = log.table.tags.len() as u64;
     let cipher = FileCipher::new(key, &header);
     let mut buf = vec![0u8; ENCRYPTED_CHUNK_SIZE];
-    for c in &log.chunks {
-        let bytes = &mut buf[..c.len as usize];
-        redo.seek(SeekFrom::Start(c.pos))?;
-        redo.read_exact(bytes)?;
-        // Never write a chunk into the file that wouldn't read back.
-        let good = c.index < count
-            && log.table.holds(c.index, bytes)
-            && cipher
-                .decrypt_chunk(c.index, c.index + 1 == count, bytes)
-                .is_ok();
-        if !good {
-            bail!("{} is damaged (chunk {})", redo_path.display(), c.index);
+    // Check every chunk before the first is written: a log damaged further
+    // on must leave the old version whole.
+    for check in [true, false] {
+        for c in &log.chunks {
+            let bytes = &mut buf[..c.len as usize];
+            redo.seek(SeekFrom::Start(c.pos))?;
+            redo.read_exact(bytes)?;
+            // Never write a chunk into the file that wouldn't read back.
+            let last = c.index + 1 == count;
+            let good = c.index < count
+                && log.table.holds(c.index, bytes)
+                && (!check || cipher.decrypt_chunk(c.index, last, bytes).is_ok());
+            if !good {
+                bail!("{} is damaged (chunk {})", redo_path.display(), c.index);
+            }
+            if !check {
+                file.seek(SeekFrom::Start(slot(c.index)))?;
+                file.write_all(bytes)?;
+                crash_point();
+            }
         }
-        file.seek(SeekFrom::Start(slot(c.index)))?;
-        file.write_all(bytes)?;
-        crash_point();
     }
     file.set_len(encrypted_len(log.table.size))?;
     file.sync_all()?;
@@ -401,6 +458,14 @@ pub fn recover(root: &Path, key: &VaultKey) -> Recovered {
     for redo in redos {
         match apply(root, key, None, &redo) {
             Ok(()) => out.finished += 1,
+            // Nothing to finish: put it aside, so it isn't reported (and
+            // doesn't stop an unlock) every time.
+            Err(_)
+                if has_no_file(root, key, &redo)
+                    && fs::rename(&redo, fsutil::with_suffix(&redo, ORPHAN_SUFFIX)).is_ok() =>
+            {
+                out.discarded += 1;
+            }
             Err(e) => out.problems.push(format!("couldn't finish saving: {e:#}")),
         }
     }
@@ -614,6 +679,42 @@ mod tests {
         assert!(redo.exists());
         // The file is untouched.
         assert_eq!(read(&f).unwrap(), vec![1; CHUNK_SIZE * 2]);
+    }
+
+    #[test]
+    fn a_redo_log_damaged_near_its_end_leaves_the_old_version_whole() {
+        let f = fixture(CHUNK_SIZE * 4);
+        let redo = commit(&f, CHUNK_SIZE * 4, &[0, 1, 3]);
+        // The third chunk in the log is damaged, the first two are fine.
+        let mut bytes = fs::read(&redo).unwrap();
+        bytes[2 * ENCRYPTED_CHUNK_SIZE + 30] ^= 1;
+        fs::write(&redo, &bytes).unwrap();
+        assert!(apply(&f.root, &f.key, Some(&f.entry), &redo).is_err());
+        assert_eq!(read(&f).unwrap(), vec![1; CHUNK_SIZE * 4]);
+    }
+
+    /// Lockbox 0.2.0 left the log of an unfinished save behind when its file
+    /// was deleted. It must not count as a problem for ever.
+    #[test]
+    fn a_redo_log_whose_file_is_gone_is_put_aside() {
+        let f = fixture(CHUNK_SIZE * 2);
+        let redo = commit(&f, CHUNK_SIZE * 2, &[1]);
+        let elsewhere = f._dir.path().join("name");
+        fs::rename(&f.entry, &elsewhere).unwrap();
+        let done = recover(&f.root, &f.key);
+        assert!(done.problems.is_empty(), "{:?}", done.problems);
+        assert_eq!((done.finished, done.discarded), (0, 1));
+        assert!(!redo.exists());
+        assert_eq!(recover(&f.root, &f.key).discarded, 0);
+
+        // A damaged log of a file that's there stays a problem.
+        fs::rename(&elsewhere, &f.entry).unwrap();
+        let redo = commit(&f, CHUNK_SIZE * 2, &[1]);
+        let mut bytes = fs::read(&redo).unwrap();
+        bytes[30] ^= 1;
+        fs::write(&redo, &bytes).unwrap();
+        assert_eq!(recover(&f.root, &f.key).problems.len(), 1);
+        assert!(redo.exists());
     }
 
     #[test]

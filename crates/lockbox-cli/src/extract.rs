@@ -24,8 +24,8 @@ use zeroize::Zeroizing;
 
 use crate::fsutil::{self, crash_point};
 use crate::journal::{self, Journal, Operation, Record};
-use crate::prompt;
 use crate::vault::{self, Entry, Kind, Vault};
+use crate::{lock, prompt};
 
 /// Suffix of a file being written in the unlocked folder.
 pub const PART_SUFFIX: &str = ".lockbox-tmp";
@@ -63,6 +63,16 @@ pub fn run(path: &Path, to: Option<&Path>) -> Result<()> {
         }
     };
     let to = to.map(fsutil::absolute).transpose()?;
+    if let Some(to) = &to
+        && fsutil::is_really_within(to, &root)
+    {
+        // The vault is deleted at the end, and the files with it.
+        bail!(
+            "{} is inside the vault, which unlocking removes; nothing was changed. Choose \
+             another place with --to",
+            to.display()
+        );
+    }
     if lockbox_mount::is_mounted(&root) {
         bail!(
             "{} is open as a drive; lock it first with `lockbox lock`, then extract it",
@@ -73,10 +83,26 @@ pub fn run(path: &Path, to: Option<&Path>) -> Result<()> {
     let password = prompt::password()?;
     let mut vault = Vault::open(&root, password.as_bytes())?;
     drop(password);
-    finish_saves(&vault);
+    if !finish_saves(&vault) {
+        // Going on would put an older version of the file in the folder and
+        // then delete the vault, with the newest version in it.
+        bail!(
+            "a save of a file isn't finished (see above), so nothing was unlocked. If the \
+             drive is full or another program is using the vault, fix that and run the \
+             command again. If the save is damaged, move its .redo file out of the vault's \
+             \"t\" folder to go back to the version of the file before it"
+        );
+    }
     let state = journal::read(&root, vault.key())?.unwrap_or_default();
     // Once every file is out (`cleanup`), the info file may be gone already.
     let is_file = !state.cleanup && vault.read_original()?.is_file;
+    if is_file && state.operation.is_none() && vault.list(&DirId::ROOT)?.is_empty() {
+        bail!(
+            "the file this vault was made for is missing from it; the vault was kept. Look for \
+             a backup of {}",
+            root.display()
+        );
+    }
 
     let check_to = |p: &Path| -> Result<()> {
         match &to {
@@ -88,8 +114,23 @@ pub fn run(path: &Path, to: Option<&Path>) -> Result<()> {
             _ => Ok(()),
         }
     };
+    // An unlock that can't finish where it started (that drive is full, gone
+    // or never existed on this PC) can go on somewhere else: what it already
+    // unlocked stays where it is, and the rest is still in the vault.
+    let elsewhere = match (&state.operation, &to) {
+        (Some(Operation::Extract(p)), Some(t)) if !state.cleanup && !fsutil::same_path(t, p) => {
+            eprintln!(
+                "An unlock into {} stopped partway. What it unlocked stays there; the rest \
+                 goes to {}.",
+                p.display(),
+                t.display()
+            );
+            true
+        }
+        _ => false,
+    };
     let (target, start) = match &state.operation {
-        None => {
+        operation if operation.is_none() || elsewhere => {
             let target = match to {
                 Some(t) => t,
                 None => vault.read_info()?,
@@ -127,7 +168,25 @@ pub fn run(path: &Path, to: Option<&Path>) -> Result<()> {
             eprintln!("Finishing an interrupted unlock into {}.", p.display());
             (p.clone(), false)
         }
+        None => unreachable!("handled above"),
     };
+    if start {
+        // Before the journal says so: until then the vault is unchanged and
+        // still opens as a drive.
+        let folder = if is_file {
+            target.parent()
+        } else {
+            Some(&*target)
+        };
+        if let Some(folder) = folder {
+            fs::create_dir_all(folder).with_context(|| {
+                format!(
+                    "can't create {}; nothing was changed. Choose another place with --to",
+                    folder.display()
+                )
+            })?;
+        }
+    }
 
     let mut journal = Journal::open(&root, vault.key())?;
     if start {
@@ -165,6 +224,10 @@ fn extract_all(
     let mut counts = Counts::default();
     if journal.state.cleanup {
         return Ok(None);
+    }
+    // A verified copy whose last rename a pulled drive undid is still a file.
+    for dir in vault.all_storage_dirs()? {
+        lock::put_whole_copies_in_place(vault, &dir)?;
     }
     if is_file {
         extract_single(vault, journal, target, &mut counts)?;
@@ -271,13 +334,12 @@ fn extract_file(
     out: &Path,
     rel: &str,
 ) -> Result<()> {
-    if journal.state.done.contains(rel) {
-        return remove_entry(entry);
-    }
     if out.exists() {
-        // The original of a file whose lock was interrupted after its copy
-        // was verified, or a file someone put here: keep it, and drop the
-        // vault's copy only if it's the same.
+        // Written out by an earlier run, the original of a file whose lock
+        // was interrupted after its copy was verified, or a file someone put
+        // here: keep it, and drop the vault's copy only if it's the same. The
+        // journal's word isn't enough: a drive that was pulled out (or a
+        // power cut) can leave the file empty or half written.
         let (in_vault, _) = vault::hash_encrypted(vault.key(), &entry.path)?;
         let existing = if out.is_file() {
             Some(vault::hash_plain(out)?)
@@ -341,10 +403,7 @@ fn extract_file(
         );
     }
     crash_point();
-    fs::rename(&part, out).with_context(|| format!("can't write {}", out.display()))?;
-    if let Some(parent) = out.parent() {
-        fsutil::sync_dir(parent)?;
-    }
+    fsutil::replace(&part, out).with_context(|| format!("can't write {}", out.display()))?;
     crash_point();
     journal.append(Record::File(rel.to_string()))?;
     remove_entry(entry)
@@ -394,8 +453,9 @@ fn remove_vault(root: &Path, journal: Journal) -> Result<()> {
 }
 
 /// Finishes the saves of big files a crash stopped partway, so every file
-/// reads as its last saved version. Only while the vault isn't open.
-pub fn finish_saves(vault: &Vault) {
+/// reads as its last saved version. Returns whether none is left
+/// unfinished. Only while the vault isn't open.
+pub fn finish_saves(vault: &Vault) -> bool {
     let done = lockbox_vault::updates::recover(&vault.root, vault.key());
     if done.finished > 0 {
         eprintln!(
@@ -403,7 +463,8 @@ pub fn finish_saves(vault: &Vault) {
             done.finished
         );
     }
-    for problem in done.problems {
+    for problem in &done.problems {
         eprintln!("Warning: {problem}");
     }
+    done.problems.is_empty()
 }

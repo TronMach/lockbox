@@ -24,6 +24,19 @@ use lockbox_vault::config::VaultList;
 use lockbox_vault::shell::{self, Registry};
 use zeroize::Zeroizing;
 
+/// Settings that keep a test's tray to itself: no idle lock (a machine
+/// nobody has touched for 30 minutes would lock its vault at the first
+/// tick), and no shortcut (another test's tray may hold it; posted presses
+/// still arrive).
+fn quiet_settings(config: &Path) {
+    fs::create_dir_all(config).unwrap();
+    fs::write(
+        config.join("tray.txt"),
+        "idle_minutes=0\nhotkey=off\nupdate_automatically=no\n",
+    )
+    .unwrap();
+}
+
 const WAIT: Duration = Duration::from_secs(60);
 
 /// Held by the tests that open vaults: each opens on the highest free
@@ -157,6 +170,7 @@ fn the_tray_unlocks_a_vault_and_every_trigger_locks_it() {
     fs::write(folder.join("return.txt"), b"owed nothing").unwrap();
     ok(&env.lock(&folder, "key.txt"));
     let config = env.path("config");
+    quiet_settings(&config);
     let vault = VaultList::load_from(&config).unwrap().entries[0]
         .path
         .clone();
@@ -333,6 +347,7 @@ fn start_tray_with(
     startup: Option<win::Startup>,
     updates: Option<win::Updates>,
 ) -> (Handle, std::thread::JoinHandle<anyhow::Result<()>>) {
+    quiet_settings(config);
     let (tx, rx) = std::sync::mpsc::channel();
     let thread = {
         let (config, answers) = (config.to_path_buf(), answers.clone());

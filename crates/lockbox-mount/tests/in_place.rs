@@ -208,6 +208,36 @@ fn a_save_cut_off_before_its_commit_leaves_the_old_version() {
 }
 
 #[test]
+fn growing_past_the_size_rewrites_nothing_until_the_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let fs = open_small(&tv.root);
+    let data = noise(5 * CHUNK + 9, 17);
+    let state = fs.create("a.bin", Kind::File).unwrap();
+    let draft = || {
+        let items = fs::read_dir(state.node().path.parent().unwrap()).unwrap();
+        let mut paths = items.map(|i| i.unwrap().path());
+        let tmp = paths.find(|p| p.to_string_lossy().ends_with(".tmp"));
+        fs::read(tmp.unwrap()).unwrap()
+    };
+    fs.write(&state, Some(0), &data[..CHUNK], false).unwrap();
+    fs.write(&state, Some(CHUNK as u64), &data[CHUNK..CHUNK + 5], false)
+        .unwrap();
+    let before = draft();
+    // This write takes it past the size. Chunks already written stay as
+    // they are, so a disk error here can't leave them half changed.
+    let at = CHUNK + 5;
+    fs.write(&state, Some(at as u64), &data[at..], false)
+        .unwrap();
+    assert!(draft()[slot(0)] == before[slot(0)]);
+    assert_eq!(read_handle(&fs, &state).unwrap(), data);
+    fs.close(&state);
+    drop(fs);
+    assert_eq!(in_tables(&tv.root, ".lbt").len(), 1);
+    assert_eq!(read_fresh(&tv.root, "a.bin"), data);
+}
+
+#[test]
 fn an_old_chunk_put_back_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let tv = common::build(dir.path());
@@ -275,6 +305,36 @@ fn deleting_or_replacing_a_file_removes_its_table() {
 }
 
 #[test]
+fn deleting_or_replacing_a_file_removes_its_unfinished_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let fs = open_small(&tv.root);
+    for rel in ["a.bin", "b.bin", "c.bin"] {
+        create(&fs, rel, &noise(3 * CHUNK, 16));
+    }
+    fs.stop_saves_after_commit(true);
+    let mut model = noise(3 * CHUNK, 16);
+    for rel in ["a.bin", "b.bin", "c.bin"] {
+        patch(&fs, rel, 5, b"changed", &mut model);
+    }
+    assert_eq!(in_tables(&tv.root, ".redo").len(), 3);
+    let a = fs.open_handle("a.bin").unwrap();
+    fs.delete(&a).unwrap();
+    fs.close(&a);
+    let b = fs.open_handle("b.bin").unwrap();
+    fs.rename(&b, "c.bin", true).unwrap();
+    fs.close(&b);
+    drop(fs);
+    // The next mount finishes the one that's left, and has nothing to say.
+    let (fs, reports) = common::open(&tv.root);
+    assert_eq!(fs.finish_interrupted_saves(), 1);
+    drop(fs);
+    assert!(reports.lock().unwrap().is_empty(), "{reports:?}");
+    assert!(in_tables(&tv.root, ".redo").is_empty());
+    assert_eq!(read_fresh(&tv.root, "c.bin"), model);
+}
+
+#[test]
 fn small_files_stay_as_they_are_until_they_grow() {
     let dir = tempfile::tempdir().unwrap();
     let tv = common::build(dir.path());
@@ -298,4 +358,34 @@ fn small_files_stay_as_they_are_until_they_grow() {
     );
     drop(fs);
     assert_eq!(read_fresh(&tv.root, "a.bin"), model);
+}
+
+#[test]
+fn a_time_that_cant_be_set_doesnt_stop_a_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let (fs, reports) = common::open(&tv.root);
+    fs.set_updatable_from(2 * CHUNK as u64);
+    let mut big = noise(4 * CHUNK, 15);
+    create(&fs, "huge.bin", &big);
+    create(&fs, "small.txt", b"old");
+    // As on a FAT32 or exFAT USB stick, which can't keep a time before 1980.
+    fs.fail_times(true);
+    for (rel, at, data) in [("huge.bin", CHUNK, b"one"), ("small.txt", 0, b"new")] {
+        let state = fs.open_handle(rel).unwrap();
+        fs.write(&state, Some(at as u64), data, false).unwrap();
+        fs.set_modified(&state, std::time::UNIX_EPOCH).unwrap();
+        fs.flush(&state).unwrap();
+        fs.close(&state);
+    }
+    fs.fail_times(false);
+    assert_eq!(reports.lock().unwrap().len(), 2, "{reports:?}");
+    assert!(fs.unsaved_files().is_empty());
+    big[CHUNK..CHUNK + 3].copy_from_slice(b"one");
+    // Later changes to the same file are saved too.
+    patch(&fs, "huge.bin", 5, b"two", &mut big);
+    assert_eq!(fs.save_before_closing(), 0);
+    drop(fs);
+    assert_eq!(read_fresh(&tv.root, "huge.bin"), big);
+    assert_eq!(read_fresh(&tv.root, "small.txt"), b"new");
 }

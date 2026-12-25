@@ -136,3 +136,32 @@ mod wide {
         assert_eq!(text(Path::new(&long)), long);
     }
 }
+
+/// An antivirus scanner opens a new file just after it's written and doesn't
+/// let it be renamed until it's done. Either file can be the one it holds.
+#[cfg(windows)]
+#[test]
+fn replace_waits_for_a_program_that_holds_either_file() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+    const FILE_SHARE_READ: u32 = 1;
+    let temp = tempfile::tempdir().unwrap();
+    let (from, to) = (temp.path().join("new.tmp"), temp.path().join("entry"));
+    for held in [&from, &to] {
+        fs::write(&from, b"new").unwrap();
+        fs::write(&to, b"old").unwrap();
+        let scanner = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(held)
+            .unwrap();
+        let done = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(scanner);
+        });
+        fsutil::replace(&from, &to).unwrap();
+        done.join().unwrap();
+        assert_eq!(fs::read(&to).unwrap(), b"new");
+        assert!(!from.exists());
+    }
+}

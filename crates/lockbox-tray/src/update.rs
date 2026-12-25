@@ -17,6 +17,7 @@
 
 use std::cmp::Ordering;
 use std::fmt;
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
@@ -200,6 +201,21 @@ pub fn hex(bytes: &[u8]) -> String {
 pub fn sha256(bytes: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes).into()
+}
+
+/// Remembers, in the settings folder `dir`, the last version whose setup
+/// was started.
+const TRIED_FILE: &str = "update-tried.txt";
+
+/// The last version whose setup was started, if known.
+pub fn tried(dir: &Path) -> Option<Version> {
+    Version::parse(&std::fs::read_to_string(dir.join(TRIED_FILE)).ok()?)
+}
+
+/// Notes that the setup of `version` is about to start. Not being able to
+/// only means it may be tried again.
+pub fn note_tried(dir: &Path, version: Version) {
+    let _ = std::fs::write(dir.join(TRIED_FILE), version.to_string());
 }
 
 /// What the tray knows about updates.
