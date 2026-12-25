@@ -91,7 +91,7 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
         let mut tries = 0;
         loop {
             match move_file_write_through(from, to) {
-                Err(e) if e.kind() == io::ErrorKind::PermissionDenied && tries < 20 => {
+                Err(e) if held_by_another(&e) && tries < 20 => {
                     tries += 1;
                     std::thread::sleep(std::time::Duration::from_millis(25 * tries));
                 }
@@ -112,6 +112,21 @@ pub fn replace(from: &Path, to: &Path) -> io::Result<()> {
         }
         Ok(())
     }
+}
+
+/// Whether another program holding a file is why `e` happened. Windows says
+/// "access denied" when it holds the file being replaced, but "sharing
+/// violation" (which has no `ErrorKind` of its own) when it holds the new
+/// one: an antivirus scanner opens a file just after it's written.
+#[cfg(windows)]
+fn held_by_another(e: &io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    e.kind() == io::ErrorKind::PermissionDenied
+        || matches!(
+            e.raw_os_error(),
+            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+        )
 }
 
 /// How long a path can be before a Win32 call needs it in `\\?\` form.
@@ -262,6 +277,25 @@ pub fn is_within(a: &Path, b: &Path) -> bool {
         }
     }
     true
+}
+
+/// Whether `a` is `b` or inside it on the disk, also when one of them is
+/// named through a link, a `subst` drive or a short (8.3) name. Neither has
+/// to exist yet.
+pub fn is_really_within(a: &Path, b: &Path) -> bool {
+    is_within(a, b) || is_within(&real_path(a), &real_path(b))
+}
+
+/// `path` with the part of it that exists resolved to its real name.
+fn real_path(path: &Path) -> PathBuf {
+    for existing in path.ancestors() {
+        if let Ok(real) = fs::canonicalize(existing)
+            && let Ok(rest) = path.strip_prefix(existing)
+        {
+            return real.join(rest).components().collect();
+        }
+    }
+    path.to_path_buf()
 }
 
 /// The absolute form of `path`, with `.` parts and trailing separators gone.

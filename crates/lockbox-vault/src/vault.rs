@@ -401,7 +401,7 @@ pub fn leftover(root: &Path) -> Result<Option<Vec<PathBuf>>> {
         let item = item?;
         let name = item.file_name();
         let known = name.to_str().is_some_and(|n| LEFTOVER_NAMES.contains(&n));
-        if !known || !item.file_type()?.is_file() {
+        if !known || !item.file_type()?.is_file() || !looks_ours(&item.path())? {
             return Ok(None);
         }
         files.push(item.path());
@@ -416,6 +416,31 @@ pub fn leftover(root: &Path) -> Result<Option<Vec<PathBuf>>> {
         return Ok(None);
     }
     Ok(Some(files))
+}
+
+/// What every encrypted file starts with, and every header.
+const FILE_START: &[u8] = b"LBXF";
+const HEADER_START: &[u8] = b"LBXVAULT";
+
+/// Whether a file with one of [`LEFTOVER_NAMES`] could be Lockbox's own: what
+/// it starts with. Someone's own file named `journal` or `info` isn't. A file
+/// cut short by a crash (or filled with zeros by one) still counts.
+fn looks_ours(path: &Path) -> Result<bool> {
+    let mut start = Vec::new();
+    File::open(path)
+        .with_context(|| format!("can't read {}", path.display()))?
+        .take(8)
+        .read_to_end(&mut start)?;
+    let magic: &[u8] = match path.file_name().and_then(|n| n.to_str()) {
+        // Each record starts with its length.
+        Some(JOURNAL_FILE) => {
+            start.drain(..start.len().min(4));
+            FILE_START
+        }
+        Some(INFO_FILE | "info.tmp") => FILE_START,
+        _ => HEADER_START,
+    };
+    Ok(start.iter().all(|b| *b == 0) || start.iter().zip(magic).all(|(a, b)| a == b))
 }
 
 /// Deletes what [`leftover`] found, and the folder.
@@ -439,6 +464,22 @@ pub fn check_plain_name(name: &str) -> Result<()> {
         bail!("the vault holds a name that isn't allowed: {name:?}");
     }
     Ok(())
+}
+
+/// A name as Windows compares it, ignoring case: each character to its one
+/// upper-case form. Those with a longer one (\u{df} to SS) or a plain letter
+/// (\u{131} to I) stay as they are, as in NTFS's own table, so names Windows
+/// tells apart are never taken for the same.
+pub fn fold_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) if c.is_ascii() || !u.is_ascii() => u,
+                _ => c,
+            }
+        })
+        .collect()
 }
 
 /// Hashes a vault file's plain contents, reading it to the end so that

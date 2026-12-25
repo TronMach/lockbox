@@ -258,10 +258,9 @@ fn find<'a>(listing: &'a Listing, name: &str) -> Option<&'a Node> {
     listing.get(&fold(name))
 }
 
-/// Case folding for name comparison. Windows compares names by upper-casing
-/// each UTF-16 unit; Unicode upper-casing is the close equivalent here.
+/// Case folding for name comparison, as Windows does it.
 fn fold(name: &str) -> String {
-    name.to_uppercase()
+    vault::fold_name(name)
 }
 
 /// Splits `\a\b\c` into its parts.
@@ -347,11 +346,31 @@ impl VaultFs {
         self.fail_saves.store(on, Ordering::Relaxed);
     }
 
+    /// For tests: writing changes to the vault's disk fails while `on`, as
+    /// if it were full, for what this thread does.
+    #[doc(hidden)]
+    pub fn fail_writes(&self, on: bool) {
+        self.fail_writes_after(on.then_some(0));
+    }
+
+    /// For tests: like [`VaultFs::fail_writes`], from the `n`-th write on.
+    #[doc(hidden)]
+    pub fn fail_writes_after(&self, n: Option<u32>) {
+        crate::draft::FAIL_WRITES.set(n);
+    }
+
     /// For tests: saves in place stop right after their commit, as a crash
     /// there would leave them.
     #[doc(hidden)]
     pub fn stop_saves_after_commit(&self, stop: bool) {
         self.apply_saves.store(!stop, Ordering::Relaxed);
+    }
+
+    /// For tests: modified times can't be set while `on`, for what this
+    /// thread does.
+    #[doc(hidden)]
+    pub fn fail_times(&self, on: bool) {
+        crate::draft::FAIL_TIMES.set(on);
     }
 
     /// Finishes the saves in place a crash stopped after their commit, and
@@ -384,6 +403,23 @@ impl VaultFs {
         self.lock_vault().read_info()
     }
 
+    /// Puts the draft at `tmp` in place if the entry it was replacing is
+    /// gone and it's whole. FAT32 and exFAT delete the old file before they
+    /// rename the new one over it, so when a USB drive is pulled out right
+    /// then, the draft is the only copy left.
+    fn rescue(&self, tmp: &Path) -> bool {
+        let entry = tmp.file_name().and_then(|n| n.to_str()).and_then(|n| {
+            let (entry, random) = n.strip_suffix(vault::TMP_SUFFIX)?.rsplit_once('.')?;
+            let ours = random.len() == 16 && random.bytes().all(|b| b.is_ascii_hexdigit());
+            ours.then(|| tmp.with_file_name(entry))
+        });
+        let Some(entry) = entry.filter(|e| matches!(e.try_exists(), Ok(false))) else {
+            return false;
+        };
+        vault::check_encrypted(self.lock_vault().key(), tmp).is_ok()
+            && fsutil::replace(tmp, &entry).is_ok()
+    }
+
     /// Removes the `*.tmp` files a killed mount (or an interrupted rename
     /// or create) left in the vault's storage folders, and returns how many.
     /// Readers already ignore them; this only stops them piling up. Call it
@@ -411,6 +447,10 @@ impl VaultFs {
                     .to_str()
                     .is_some_and(|n| n.ends_with(vault::TMP_SUFFIX));
                 if is_tmp && item.file_type().is_ok_and(|t| t.is_file()) {
+                    if self.rescue(&item.path()) {
+                        (self.report)("put back a file whose save was cut off as it was replaced");
+                        continue;
+                    }
                     match fsutil::remove_file(&item.path()) {
                         Ok(()) => removed += 1,
                         Err(e) => (self.report)(&format!(
@@ -935,11 +975,26 @@ impl VaultFs {
             if node.parent == id && node.name.is_empty() {
                 return Err(FsError::Denied);
             }
-            let mut tree = self.lock_tree();
-            self.ensure_listing(&mut tree, &id)?;
-            if !tree.listings[&id.0].is_empty() {
-                return Err(FsError::NotEmpty);
-            }
+            self.check_empty(&mut self.lock_tree(), &id)?;
+        }
+        Ok(())
+    }
+
+    /// Fails unless nothing is stored in folder `id`. Entries that couldn't
+    /// be read are left out of its listing but still count: deleting the
+    /// folder would destroy contents that may be recoverable.
+    fn check_empty(&self, tree: &mut Tree, id: &DirId) -> Result<(), FsError> {
+        self.ensure_listing(tree, id)?;
+        if !tree.listings[&id.0].is_empty() {
+            return Err(FsError::NotEmpty);
+        }
+        let hidden = self.lock_vault().list(id).map_err(io_err)?.len();
+        if hidden > 0 {
+            (self.report)(&format!(
+                "a folder that looks empty wasn't deleted: it holds {hidden} damaged entries \
+                 that can't be shown. Run `lockbox verify`"
+            ));
+            return Err(FsError::NotEmpty);
         }
         Ok(())
     }
@@ -957,10 +1012,7 @@ impl VaultFs {
             return Err(FsError::Denied);
         }
         if let Some(id) = node.dir {
-            self.ensure_listing(&mut tree, &id)?;
-            if !tree.listings[&id.0].is_empty() {
-                return Err(FsError::NotEmpty);
-            }
+            self.check_empty(&mut tree, &id)?;
         }
         inner.reader = None;
         if let Some(draft) = inner.draft.take() {
@@ -972,7 +1024,7 @@ impl VaultFs {
             let _ = std::fs::remove_file(side);
         }
         if let Some(table) = table {
-            let _ = std::fs::remove_file(table);
+            updates::remove_table(&table);
         }
         if let Some(id) = node.dir {
             let storage = self.lock_vault().storage_dir(&id);
@@ -1019,7 +1071,10 @@ impl VaultFs {
         inner.live()?;
         // Changes the program thinks are saved must be, before the file
         // moves (it may be about to replace the file it was copied from).
-        if inner.unsaved.is_some() {
+        // A draft is kept in its file's folder, which can be deleted once
+        // the file has moved out of it.
+        let leaves = inner.draft.is_some() && inner.node.parent != new_parent_id;
+        if inner.unsaved.is_some() || leaves {
             self.save(&mut inner)?;
         }
         let node = inner.node.clone();
@@ -1077,7 +1132,7 @@ impl VaultFs {
                 }
             }
             if let Some(table) = replaced_table {
-                let _ = std::fs::remove_file(table);
+                updates::remove_table(&table);
             }
             if let Some(old_side) = long_name_file(&node.path)
                 && Some(&old_side) != target.long_name.as_ref().map(|(p, _)| p)

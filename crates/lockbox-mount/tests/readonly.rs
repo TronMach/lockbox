@@ -318,3 +318,23 @@ fn nothing_plain_is_visible_in_the_vault_folder() {
         assert!(!plain.contains(&name.to_lowercase()), "{name}");
     }
 }
+
+/// Windows tells these apart (upper-casing \u{df} gives two letters, which NTFS
+/// doesn't do), so an open vault has to show both, each with its own contents.
+#[test]
+fn names_that_only_look_alike_in_capitals_are_both_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let tv = common::build(dir.path());
+    let mut v = Vault::open(&tv.root, PASSWORD).unwrap();
+    let names = ["Stra\u{df}e.txt", "Strasse.txt", "\u{131}d.txt", "id.txt"];
+    for name in names {
+        common::add_file(&mut v, &DirId::ROOT, name, name.as_bytes());
+    }
+    drop(v);
+    let (fs, reports) = common::open(&tv.root);
+    for name in names {
+        assert_eq!(read_all(&fs, name), name.as_bytes(), "{name}");
+        assert_eq!(fs.lookup(&name.to_ascii_uppercase()).unwrap().name, name);
+    }
+    assert!(reports.lock().unwrap().is_empty());
+}
