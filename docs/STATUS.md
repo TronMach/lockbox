@@ -392,6 +392,34 @@ Lock with Lockbox and Unlock with Lockbox now show on Windows 11's first right-c
 
 Tests: `lockbox-menu`'s own (vault names; Unlock on a vault folder, Lock on anything else, hidden for several items, roots and items without a path; the programs and arguments match the classic verbs; the class id matches the manifest). The installer test records whether the package registered on the runner (Windows Server may not take it) and checks it's gone after uninstalling. Whether the items show on the first menu and run is a check on the PC.
 
+### Fixes from the 0.2.0 audit (2026-12-25)
+
+An audit before real files go in found ways to lose saved work. Each fix has a test that failed before it.
+
+**Saves in an open vault** (`draft.rs`, `fs.rs`, `updates.rs`, `fsutil.rs`):
+
+- A chunk that can't be written (a full disk, one passing error) stays in memory. It was dropped, and the next save put zeros or the old bytes in its place and reported success. A write that fails past the end no longer leaves the file longer, and a cut that fails cuts nothing.
+- A modified time that can't be set no longer fails a save, and the scratch file stays open over the rename that commits it.
+- A redo log is checked whole before its first chunk is written. It's found again when its file was renamed or moved, removed with its file, and set aside (`.redo.orphan`) when its file is nowhere in the vault.
+- Growing past 64 MiB rewrites nothing until the save.
+- A folder holding entries that can't be shown isn't deleted as empty. A changed file is saved before it moves to another folder.
+- `fsutil::replace` also waits out a sharing or lock violation (an antivirus holding the new file).
+- When a vault opens, a whole draft whose file is gone (a FAT or exFAT drive pulled out during the replace) is put back instead of deleted.
+
+**Lock and unlock** (`lock.rs`, `extract.rs`, `journal.rs`, `verify.rs`, `vault.rs`):
+
+- An original is deleted only if it's still what was copied. On Windows no program can write to it while it's being locked, so a file open for writing stops the lock with an error. A file saved again after an interrupted lock is locked again.
+- An unlock makes its target first, can go on into another folder (`--to`) if it can't finish where it started, stops while a save is unfinished, and never drops the vault's copy of a file without comparing it.
+- Renames are write-through. A whole `.tmp` copy with no entry is put in place, not deleted.
+- A tail of zeros in the journal (a power cut) is dropped.
+- Refused up front: unlocking into the vault, a vault or a recovery key file inside the folder being locked (by any path), names that differ only in capitals or end in a dot or space. Someone's own files named `journal` or `info` aren't taken for leftovers.
+- A lock isn't finished without its folder, a plain folder beside its vault isn't called locked, and a one-file vault whose file is missing is reported.
+- Names are compared letter by letter, so `Straße.txt` and `Strasse.txt` are two files.
+
+**Tray:** save problems wait to be read before `lockbox` ends; a vault that locks late keeps its place and says when it's done; a menu choice keeps edits made to `tray.txt`; an unreadable vault list is said once; a shortcut another program holds is said in a notice; Unlock during an update says why nothing opens; an update that didn't install isn't retried by itself, and a waiting one is checked again before it's installed.
+
+Only the Linux tests ran while these were written; the Windows ones run in CI.
+
 ## Next: milestone 9, moving real files
 
 **First, a few checks on a real PC** (about 10 minutes; nothing uses Win+L or needs the PC on overnight):
