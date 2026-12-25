@@ -10,6 +10,8 @@
 
 use std::io::Write;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+use std::thread::JoinHandle;
 
 use anyhow::{Result, bail};
 use lockbox_mount::{MountAt, VaultFs};
@@ -92,7 +94,7 @@ pub fn run(path: &Path, drive: Option<char>, at_folder: bool) -> Result<()> {
         .map_or(root.as_path(), |o| o.path.as_path())
         .display()
         .to_string();
-    lockbox_mount::mount_and_wait(fs, at, |point| {
+    let closed = lockbox_mount::mount_and_wait(fs, at, |point| {
         // Where it is, on standard output, for scripts: `Z:\` or a folder.
         let shown = if point.ends_with(':') {
             format!("{point}\\")
@@ -110,7 +112,11 @@ pub fn run(path: &Path, drive: Option<char>, at_folder: bool) -> Result<()> {
              lock it again, press Ctrl+C here or run `lockbox lock \"{lock_name}\"`.",
             root.display()
         );
-    })?;
+    });
+    // Closing can find changes it can't save: keep that window up until it's
+    // read, since it goes away with this process.
+    PROBLEMS.wait_until_read();
+    closed?;
     eprintln!("Locked again: {} is closed.", root.display());
     Ok(())
 }
@@ -127,20 +133,97 @@ fn report(vault: &str, problem: &str) {
     let _ = vault;
 }
 
-/// Shows one window at a time about saves that failed, on a thread of its
-/// own so the drive keeps working while it's up.
+/// Shows a window about a save that failed, unless a test turned them off.
 #[cfg(windows)]
 fn show_save_problem(vault: &str, problem: &str) {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static SHOWING: AtomicBool = AtomicBool::new(false);
-    if std::env::var_os("LOCKBOX_NO_SAVE_WINDOWS").is_some() || SHOWING.swap(true, Ordering::SeqCst)
-    {
+    if std::env::var_os("LOCKBOX_NO_SAVE_WINDOWS").is_some() {
         return;
     }
     let title = format!("Lockbox: {vault}");
-    let text = problem.to_string();
-    std::thread::spawn(move || {
-        lockbox_ui::notice::notice(&title, "A file couldn't be saved", &text);
-        SHOWING.store(false, Ordering::SeqCst);
+    PROBLEMS.add(problem, move |text| {
+        lockbox_ui::notice::notice(&title, "A file couldn't be saved", text);
     });
+}
+
+/// The problems shown in windows.
+static PROBLEMS: Problems = Problems(Mutex::new(Shown {
+    waiting: Vec::new(),
+    window: None,
+    up: false,
+}));
+
+/// Shows problems one window at a time, on a thread of its own so the drive
+/// keeps working while it's up. Problems that come meanwhile share the next.
+struct Problems(Mutex<Shown>);
+
+struct Shown {
+    waiting: Vec<String>,
+    window: Option<JoinHandle<()>>,
+    up: bool,
+}
+
+impl Problems {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn add(&'static self, problem: &str, show: impl Fn(&str) + Send + 'static) {
+        let mut shown = self.lock();
+        shown.waiting.push(problem.to_string());
+        if std::mem::replace(&mut shown.up, true) {
+            return;
+        }
+        shown.window = Some(std::thread::spawn(move || {
+            loop {
+                let mut shown = self.lock();
+                let text = std::mem::take(&mut shown.waiting).join("\n\n");
+                if text.is_empty() {
+                    shown.up = false;
+                    return;
+                }
+                drop(shown);
+                show(&text);
+            }
+        }));
+    }
+
+    fn wait_until_read(&self) {
+        let window = self.lock().window.take();
+        if let Some(window) = window {
+            let _ = window.join();
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shown> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn every_problem_is_shown_and_read_before_the_program_ends() {
+        static READ: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let (up, is_up) = channel();
+        let show = move |text: &str| {
+            up.send(()).unwrap();
+            // Someone reading it.
+            std::thread::sleep(Duration::from_millis(100));
+            READ.lock().unwrap().push(text.to_string());
+        };
+        PROBLEMS.add("a.txt couldn't be saved", show.clone());
+        is_up.recv().unwrap();
+        // While that window is up, two more fail as the vault closes.
+        PROBLEMS.add("b.txt couldn't be saved", show.clone());
+        PROBLEMS.add("c.txt couldn't be saved", show);
+        PROBLEMS.wait_until_read();
+        assert_eq!(
+            *READ.lock().unwrap(),
+            [
+                "a.txt couldn't be saved",
+                "b.txt couldn't be saved\n\nc.txt couldn't be saved"
+            ]
+        );
+    }
 }

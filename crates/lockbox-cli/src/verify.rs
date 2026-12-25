@@ -74,8 +74,17 @@ pub fn check(vault: &mut Vault) -> Result<Report> {
         Ok(None) => {}
         Err(e) => report.problems.push(format!("journal: {e}")),
     }
-    if let Err(e) = vault.read_info() {
-        report.problems.push(format!("info file: {e:#}"));
+    match vault.read_original() {
+        // An unfinished lock or unlock can have the file outside the vault.
+        Ok(original) if original.is_file && !vault.root.join(vault::JOURNAL_FILE).exists() => {
+            if vault.list(&DirId::ROOT).is_ok_and(|e| e.is_empty()) {
+                report
+                    .problems
+                    .push("the file this vault was made for is missing from it".to_string());
+            }
+        }
+        Ok(_) => {}
+        Err(e) => report.problems.push(format!("info file: {e:#}")),
     }
 
     let mut reached = HashSet::new();

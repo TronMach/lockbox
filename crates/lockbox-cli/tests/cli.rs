@@ -506,3 +506,234 @@ fn the_vault_list_keeps_itself_and_can_be_edited() {
     let listed = stdout(&env.run(&["vaults", "list"], ""));
     assert!(listed.contains("Two\tmissing\t"), "{listed}");
 }
+
+/// A big file's save was committed but couldn't be written into the file
+/// (another program held it, or the disk was full), then the file was
+/// renamed and the vault closed.
+#[test]
+fn extract_keeps_the_newest_version_of_a_big_file() {
+    use lockbox_mount::VaultFs;
+    use lockbox_vault::vault::Vault;
+    let env = Env::new();
+    let folder = env.path("Private");
+    fs::create_dir(&folder).unwrap();
+    let mut data = noise(300_000, 90);
+    fs::write(folder.join("big.bin"), &data).unwrap();
+    ok(&env.lock(&folder, "key.txt"));
+    let root = env.path("Private.lockbox");
+    {
+        let vault = Vault::open(&root, PASSWORD.as_bytes()).unwrap();
+        let fs = VaultFs::new(vault, |_| {}).unwrap();
+        fs.set_updatable_from(100_000);
+        // The first save makes it updatable, the second stops early.
+        for (stop, at) in [(false, 9), (true, 70_000)] {
+            fs.stop_saves_after_commit(stop);
+            let big = fs.open_handle("big.bin").unwrap();
+            fs.write(&big, Some(at), b"changed", false).unwrap();
+            fs.close(&big);
+            data[at as usize..at as usize + 7].copy_from_slice(b"changed");
+        }
+        let big = fs.open_handle("big.bin").unwrap();
+        fs.rename(&big, "renamed.bin", false).unwrap();
+        fs.close(&big);
+    }
+    let out = env.run(
+        &["unlock", "--extract", root.to_str().unwrap()],
+        &format!("{PASSWORD}\n"),
+    );
+    ok(&out);
+    assert!(!root.exists());
+    assert!(
+        fs::read(folder.join("renamed.bin")).unwrap() == data,
+        "the newest version came out"
+    );
+}
+
+/// An unlock whose target can't be made (the drive it was locked from isn't
+/// on this PC) changes nothing, and one that stopped partway can go on
+/// somewhere else, so its vault is never stuck.
+#[test]
+fn an_unlock_that_cant_finish_there_can_finish_elsewhere() {
+    let env = Env::new();
+    let folder = env.path("Private");
+    make_tree(&folder);
+    let original = snapshot(&folder);
+    ok(&env.lock(&folder, "key.txt"));
+    let vault = env.path("Private.lockbox");
+    let v = vault.to_str().unwrap();
+    let before = snapshot(&vault);
+    let pw = format!("{PASSWORD}\n");
+
+    // A folder can't be made inside a file.
+    fs::write(env.path("file"), b"").unwrap();
+    let nowhere = env.path("file").join("out");
+    let msg = failed(&env.run(
+        &["unlock", "--extract", v, "--to", nowhere.to_str().unwrap()],
+        &pw,
+    ));
+    assert!(msg.contains("nothing was changed"), "{msg}");
+    assert_eq!(snapshot(&vault), before, "the vault was changed");
+
+    // Stopped partway: finish it in another place.
+    let first = env.path("first");
+    let second = env.path("second");
+    if cfg!(debug_assertions) {
+        let out = env.run_crashing(
+            &["unlock", "--extract", v, "--to", first.to_str().unwrap()],
+            &pw,
+            Some(20),
+        );
+        assert_eq!(out.status.code(), Some(CRASH), "{}", failed(&out));
+    }
+    ok(&env.run(
+        &["unlock", "--extract", v, "--to", second.to_str().unwrap()],
+        &pw,
+    ));
+    assert!(!vault.exists());
+    let mut both = snapshot(&second);
+    if first.exists() {
+        both.extend(
+            snapshot(&first)
+                .into_iter()
+                .filter(|(rel, _)| !rel.ends_with(".lockbox-tmp")),
+        );
+    }
+    assert_eq!(both, original);
+}
+
+/// Places that would destroy what they're given: files unlocked into the
+/// vault that's then deleted, a vault inside the folder it locks (by another
+/// name for that folder), and the recovery key locked into its own vault.
+#[test]
+fn refuses_places_that_would_be_deleted() {
+    let env = Env::new();
+    let folder = env.path("Private");
+    make_tree(&folder);
+    let original = snapshot(&folder);
+    let pw = format!("{PASSWORD}\n");
+    let twice = format!("{PASSWORD}\n{PASSWORD}\n");
+    let f = folder.to_str().unwrap();
+
+    let key = folder.join("key.txt");
+    let msg = failed(&env.run(
+        &["lock", f, "--recovery-key-out", key.to_str().unwrap()],
+        &twice,
+    ));
+    assert!(msg.contains("nothing was changed"), "{msg}");
+    assert_eq!(snapshot(&folder), original);
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(env.dir.path(), env.path("alias")).unwrap();
+        let inside = env.path("alias").join("Private").join("vault");
+        let msg = failed(&env.run(
+            &[
+                "lock",
+                f,
+                "--vault",
+                inside.to_str().unwrap(),
+                "--recovery-key-out",
+                env.path("key.txt").to_str().unwrap(),
+            ],
+            &twice,
+        ));
+        assert!(msg.contains("can't be inside"), "{msg}");
+        assert_eq!(snapshot(&folder), original);
+    }
+
+    ok(&env.lock(&folder, "key2.txt"));
+    let vault = env.path("Private.lockbox");
+    let before = snapshot(&vault);
+    for inside in ["t", "plain"] {
+        let to = vault.join(inside);
+        let msg = failed(&env.run(
+            &[
+                "unlock",
+                "--extract",
+                vault.to_str().unwrap(),
+                "--to",
+                to.to_str().unwrap(),
+            ],
+            &pw,
+        ));
+        assert!(msg.contains("inside the vault"), "{msg}");
+        assert_eq!(snapshot(&vault), before);
+    }
+}
+
+/// Someone's own folder that happens to hold only files named like a vault's
+/// (`journal`, `info`) isn't what's left of a vault, and is never cleared away.
+#[test]
+fn a_folder_with_a_file_named_journal_is_not_a_leftover_vault() {
+    let env = Env::new();
+    let diary = env.path("diary");
+    fs::create_dir(&diary).unwrap();
+    fs::write(diary.join("journal"), b"Dear diary").unwrap();
+    fs::write(diary.join("info"), b"about me").unwrap();
+    let mine = snapshot(&diary);
+
+    failed(&env.run(&["unlock", "--extract", diary.to_str().unwrap()], ""));
+    assert_eq!(snapshot(&diary), mine);
+
+    let folder = env.path("Private");
+    make_tree(&folder);
+    failed(&env.run(
+        &[
+            "lock",
+            folder.to_str().unwrap(),
+            "--vault",
+            diary.to_str().unwrap(),
+            "--recovery-key-out",
+            env.path("key.txt").to_str().unwrap(),
+        ],
+        &format!("{PASSWORD}\n{PASSWORD}\n"),
+    ));
+    assert_eq!(snapshot(&diary), mine);
+}
+
+/// An open vault shows on a drive letter, so a program can make the folder
+/// again where it was. Locking then mustn't say those plain files are locked.
+#[test]
+fn a_plain_folder_made_again_is_not_called_locked() {
+    let env = Env::new();
+    let folder = env.path("Taxes");
+    make_tree(&folder);
+    ok(&env.lock(&folder, "key.txt"));
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("2026.txt"), b"new plain file").unwrap();
+
+    let msg = failed(&env.run(&["lock", folder.to_str().unwrap()], ""));
+    assert!(msg.contains("NOT locked"), "{msg}");
+    assert!(folder.join("2026.txt").exists());
+
+    fs::remove_dir_all(&folder).unwrap();
+    let msg = failed(&env.run(&["lock", folder.to_str().unwrap()], ""));
+    assert!(msg.contains("already locked"), "{msg}");
+}
+
+/// Names an open vault couldn't show, or Windows couldn't unlock, are refused
+/// while the files are still in their folder (folders made by WSL can hold
+/// them).
+#[cfg(unix)]
+#[test]
+fn names_windows_cant_tell_apart_are_refused() {
+    let env = Env::new();
+    for (n, names) in [
+        ["Foo.txt", "foo.txt"],
+        ["\u{c9}t\u{e9}", "\u{e9}t\u{e9}"],
+        ["a", "b."],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let folder = env.path(&format!("f{n}"));
+        fs::create_dir(&folder).unwrap();
+        for name in names {
+            fs::write(folder.join(name), name).unwrap();
+        }
+        let before = snapshot(&folder);
+        let msg = failed(&env.lock(&folder, &format!("key{n}.txt")));
+        assert!(msg.contains("nothing was changed"), "{msg}");
+        assert_eq!(snapshot(&folder), before);
+    }
+}

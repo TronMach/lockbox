@@ -16,6 +16,7 @@ use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow, bail};
+use lockbox_core::names::SHORTENED_SUFFIX;
 use lockbox_core::{DirId, RecoveryKey, VaultHeader, file::EncryptWriter};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
@@ -53,7 +54,7 @@ pub fn scan(root: &Path) -> Result<Tree> {
         let shown: Vec<_> = problems.iter().take(5).map(|p| format!("  {p}")).collect();
         bail!(
             "{} can't be locked; nothing was changed. Lockbox doesn't follow links or \
-             junctions and needs Unicode names. Found:\n{}{}",
+             junctions and needs names Windows can open. Found:\n{}{}",
             root.display(),
             shown.join("\n"),
             if problems.len() > 5 {
@@ -72,12 +73,27 @@ fn scan_into(dir: &Path, rel: &str, tree: &mut Tree, problems: &mut Vec<String>)
         items.push(item?);
     }
     items.sort_by_key(|i| i.file_name());
+    let mut seen = HashMap::new();
     for item in items {
         let path = item.path();
         let Some(name) = item.file_name().to_str().map(str::to_owned) else {
             problems.push(format!("{} (name isn't valid Unicode)", path.display()));
             continue;
         };
+        // An open vault could show only one of them, and only one of them
+        // could be unlocked back to a Windows folder.
+        if let Some(other) = seen.insert(vault::fold_name(&name), name.clone()) {
+            problems.push(format!(
+                "{} (its name differs only in capitals from \"{other}\"; rename one)",
+                path.display()
+            ));
+        }
+        if name.ends_with(['.', ' ']) {
+            problems.push(format!(
+                "{} (Windows programs can't open a name that ends in a dot or a space)",
+                path.display()
+            ));
+        }
         let child = if rel.is_empty() {
             name
         } else {
@@ -138,13 +154,36 @@ pub fn run(folder: &Path, vault_path: Option<&Path>, recovery: &RecoveryChoice) 
         Some(v) => fsutil::absolute(v)?,
         None => vault::default_vault_for(&source)?,
     };
-    if fsutil::is_within(&root, &source) || fsutil::is_within(&source, &root) {
+    if fsutil::is_really_within(&root, &source) || fsutil::is_really_within(&source, &root) {
         bail!("the vault can't be inside the folder it locks, or the other way round");
+    }
+    if let Some(out) = recovery.out {
+        let out = fsutil::absolute(out)?;
+        if [&source, &root]
+            .iter()
+            .any(|f| fsutil::is_really_within(&out, f))
+        {
+            bail!(
+                "{} is inside the folder being locked, so the recovery key would be locked away \
+                 with it; nothing was changed. Choose somewhere else for it",
+                out.display()
+            );
+        }
     }
 
     if root.join(vault::HEADER_FILE).is_file() {
         if !root.join(vault::JOURNAL_FILE).is_file() {
-            if close_if_open(&root)? {
+            let closed = close_if_open(&root)?;
+            if holds_plain_files(&source) {
+                bail!(
+                    "{} is locked in the vault {}, but there's also a plain {0} on the disk, \
+                     made since then: it is NOT locked. Unlock the vault and move those files \
+                     into it, or rename the plain one and lock it as a vault of its own",
+                    source.display(),
+                    root.display()
+                );
+            }
+            if closed {
                 return Ok(Outcome::Closed(root));
             }
             if lockbox_mount::remove_stale_mount_point(&source)? {
@@ -172,6 +211,13 @@ pub fn run(folder: &Path, vault_path: Option<&Path>, recovery: &RecoveryChoice) 
         }
     }
     create(&source, &root, recovery)
+}
+
+/// Whether there's a plain file, or a plain folder with something in it, at
+/// `path` (not a mount point or a link).
+fn holds_plain_files(path: &Path) -> bool {
+    is_link(path).is_ok_and(|link| !link)
+        && (path.is_file() || fs::read_dir(path).is_ok_and(|mut items| items.next().is_some()))
 }
 
 /// Closes the vault at `root` if it's open as a drive. Returns whether it was.
@@ -330,8 +376,24 @@ fn resume(source: &Path, root: &Path) -> Result<Outcome> {
             root.display()
         ),
     }
-    eprintln!("Finishing an interrupted lock of {}.", source.display());
     let is_file = vault.read_original()?.is_file;
+    // Without this, a folder that's only out of reach (its drive isn't
+    // plugged in, it was renamed) would count as locked with files left in it.
+    let all_moved = if is_file {
+        file_name(source).is_ok_and(|name| state.done.contains(name))
+    } else {
+        state.cleanup
+    };
+    if !source.exists() && !all_moved {
+        bail!(
+            "{} isn't there, so its lock can't be finished; nothing was changed. If its drive \
+             isn't plugged in or it was moved, put it back and try again. To get back the files \
+             already in the vault, run `lockbox unlock --extract \"{}\"`",
+            source.display(),
+            root.display()
+        );
+    }
+    eprintln!("Finishing an interrupted lock of {}.", source.display());
     let journal = Journal::open(root, vault.key())?;
     lock_files(&mut vault, journal, source, is_file)
 }
@@ -378,10 +440,7 @@ fn move_files(
     if is_file && source.exists() {
         let name = file_name(source)?.to_string();
         counts = (1, 0);
-        if !journal.state.done.contains(&name) {
-            lock_file(vault, &mut journal, &DirId::ROOT, &name, source, &name)?;
-        }
-        fsutil::remove_file(source)?;
+        move_file(vault, &mut journal, &DirId::ROOT, &name, source, &name)?;
         if let Some(parent) = source.parent() {
             fsutil::sync_dir(parent)?;
         }
@@ -400,11 +459,12 @@ fn move_files(
         for rel in &tree.files {
             let (parent, name) = split_rel(rel);
             let src = fsutil::join_rel(source, rel);
-            if !journal.state.done.contains(rel) {
-                lock_file(vault, &mut journal, &ids[parent], name, &src, rel)?;
-            }
-            fsutil::remove_file(&src)?;
+            move_file(vault, &mut journal, &ids[parent], name, &src, rel)?;
             crash_point();
+        }
+        // Every file is in the vault: from here the folder may be gone.
+        if !journal.state.cleanup {
+            journal.append(Record::Cleanup)?;
         }
         for rel in tree.dirs.iter().rev() {
             let dir = fsutil::join_rel(source, rel);
@@ -427,9 +487,50 @@ fn move_files(
     Ok(counts)
 }
 
-/// Encrypts one file into the vault and verifies the copy. The original
-/// is left for the caller to delete.
-fn lock_file(
+/// An original file, held open from before it's read until it's deleted, so
+/// that what's deleted is what was copied. On Windows no program can write to
+/// it meanwhile (and it can't be opened here while one can); elsewhere, and
+/// for a program that replaces the file, [`Self::remove`] notices.
+struct Original<'a> {
+    path: &'a Path,
+    file: File,
+    before: fs::Metadata,
+}
+
+impl<'a> Original<'a> {
+    fn open(path: &'a Path) -> Result<Self> {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ | FILE_SHARE_DELETE: not FILE_SHARE_WRITE.
+            options.share_mode(0x1 | 0x4);
+        }
+        let file = options
+            .open(path)
+            .with_context(|| format!("can't read {}", path.display()))?;
+        let before = file.metadata()?;
+        Ok(Self { path, file, before })
+    }
+
+    /// Deletes the original, unless it was changed since it was opened.
+    fn remove(self) -> Result<()> {
+        let now = fs::symlink_metadata(self.path)
+            .with_context(|| format!("can't read {}", self.path.display()))?;
+        if now.len() != self.before.len() || now.modified().ok() != self.before.modified().ok() {
+            bail!(
+                "{} was changed while it was being locked, so it wasn't deleted",
+                self.path.display()
+            );
+        }
+        fsutil::remove_file(self.path)
+    }
+}
+
+/// Moves one file into the vault: copies it, unless an earlier run already
+/// did, and deletes the original.
+fn move_file(
     vault: &mut Vault,
     journal: &mut Journal,
     dir: &DirId,
@@ -437,6 +538,35 @@ fn lock_file(
     src: &Path,
     rel: &str,
 ) -> Result<()> {
+    let original = Original::open(src)?;
+    if journal.state.done.contains(rel) {
+        // An earlier run copied it but couldn't delete it. It may have been
+        // saved again since: then the file here is the one to lock.
+        let copy = vault.target(dir, name, Kind::File).path;
+        let copied = vault::hash_encrypted(vault.key(), &copy).ok().map(|h| h.0);
+        if copied == Some(vault::hash_plain(src)?) {
+            return original.remove();
+        }
+        eprintln!(
+            "{} changed since it was copied; locking it again.",
+            src.display()
+        );
+    }
+    lock_file(vault, journal, dir, name, &original, rel)?;
+    original.remove()
+}
+
+/// Encrypts one file into the vault and verifies the copy. The original
+/// is left for the caller to delete.
+fn lock_file(
+    vault: &mut Vault,
+    journal: &mut Journal,
+    dir: &DirId,
+    name: &str,
+    original: &Original,
+    rel: &str,
+) -> Result<()> {
+    let src = original.path;
     let target = vault.target(dir, name, Kind::File);
     if let Some((side, encrypted)) = &target.long_name {
         fsutil::write_atomic(side, encrypted.as_bytes())?;
@@ -444,8 +574,8 @@ fn lock_file(
     let tmp = fsutil::with_suffix(&target.path, TMP_SUFFIX);
 
     let expected = {
-        let mut input = File::open(src).with_context(|| format!("can't read {}", src.display()))?;
-        let modified = input.metadata()?.modified().ok();
+        let mut input = &original.file;
+        let modified = original.before.modified().ok();
         let out = File::create(&tmp).with_context(|| format!("can't write {}", tmp.display()))?;
         let mut writer =
             EncryptWriter::new(vault.key(), BufWriter::with_capacity(vault::COPY_BUF, out))?;
@@ -477,27 +607,44 @@ fn lock_file(
     if actual != expected {
         fsutil::remove_file(&tmp)?;
         bail!(
-            "the encrypted copy of {} didn't read back the same (was it changed while \
-             locking?); the original is untouched",
+            "the encrypted copy of {} didn't read back the same; the original is untouched",
             src.display()
         );
     }
     crash_point();
 
-    fs::rename(&tmp, &target.path)
+    fsutil::replace(&tmp, &target.path)
         .with_context(|| format!("can't write {}", target.path.display()))?;
-    if let Some(parent) = target.path.parent() {
-        fsutil::sync_dir(parent)?;
-    }
     crash_point();
     journal.append(Record::File(rel.to_string()))?;
     Ok(())
 }
 
+/// Renames each `.tmp` file in `dir` that's a file's whole copy to its name,
+/// if nothing has that name.
+pub fn put_whole_copies_in_place(vault: &Vault, dir: &Path) -> Result<()> {
+    for item in fs::read_dir(dir)? {
+        let tmp = item?.path();
+        let name = tmp.file_name().unwrap_or_default().to_string_lossy();
+        let Some(base) = name.strip_suffix(TMP_SUFFIX) else {
+            continue;
+        };
+        let place = dir.join(base);
+        let is_file = !base.trim_end_matches(SHORTENED_SUFFIX).contains('.');
+        if is_file && !place.exists() && vault::hash_encrypted(vault.key(), &tmp).is_ok() {
+            fsutil::replace(&tmp, &place)?;
+        }
+    }
+    Ok(())
+}
+
 /// Deletes `.tmp` files and `.name` files with no entry, left in the vault
-/// by interrupted writes.
+/// by interrupted writes. A whole `.tmp` copy of a file that isn't in the
+/// vault is kept, and put in place: a drive pulled out (or a power cut) can
+/// undo the rename that finished it after its original was deleted.
 fn remove_temporary_files(vault: &Vault) -> Result<()> {
     for dir in vault.all_storage_dirs()? {
+        put_whole_copies_in_place(vault, &dir)?;
         for item in fs::read_dir(&dir)? {
             let item = item?;
             let name = item.file_name().to_string_lossy().into_owned();
